@@ -1241,7 +1241,11 @@ impl Browser {
             Overlay::Update(Update::Downloading(progress, tag)) => {
                 let (now, all) = progress.bytes();
                 let mb = |b: u32| b as f32 / 1e6;
-                let line = if all > 0 { format!("Downloading {tag}...  {:.1} of {:.1} MB", mb(now), mb(all)) } else { "Connecting...".to_string() };
+                let line = match (now, all) {
+                    (_, 0) => "Connecting...".to_string(),
+                    (now, all) if now >= all => "Installing...".to_string(),
+                    _ => format!("Downloading {tag}...  {:.1} of {:.1} MB", mb(now), mb(all)),
+                };
                 dialog(c, p, "Updating", &line, "B  Cancel");
                 c.fill(p, 400.0, 378.0, 480.0, 14.0, EDGE);
                 c.fill(p, 400.0, 378.0, 480.0 * if all > 0 { now as f32 / all as f32 } else { 0.0 }, 14.0, FOCUS);

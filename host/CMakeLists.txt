@@ -17,7 +17,8 @@ target_compile_definitions(game PRIVATE WASM_THREADS_PTHREADS _GNU_SOURCE)
 target_include_directories(game PRIVATE ${GAME} ${W2C2})
 # The recompiler: with FPX_JIT set it runs what's made for the console, in a simulator.
 add_executable(fpx-pc data.S wasm.c wasi.c gpu.c net.c imports.c blend.c platform_linux.c jit.c jit_ppc.c jit_simulated.c ${PORT}/build/shaders-pc/shaders.c)
-set_source_files_properties(data.S PROPERTIES OBJECT_DEPENDS ${GAME}/data_name.h)
+set_source_files_properties(data.S PROPERTIES OBJECT_DEPENDS "${GAME}/data_name.h;${PORT}/assets/cacert.pem"
+	COMPILE_DEFINITIONS "CERTIFICATES_FILE=\"${PORT}/assets/cacert.pem\"")
 target_compile_options(fpx-pc PRIVATE $<$<COMPILE_LANGUAGE:C>:-O2 -g -Wall -Wextra -Wno-unused-function>)
 target_compile_definitions(fpx-pc PRIVATE _GNU_SOURCE WASM_THREADS_PTHREADS CURL_STATICLIB BUILD_TIME=1 JIT_SIMULATED)
 target_include_directories(fpx-pc PRIVATE . ${GAME} ${PORT}/build/shaders-pc ${W2C2} ${NET}/include)

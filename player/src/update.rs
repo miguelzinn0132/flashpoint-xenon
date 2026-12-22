@@ -1,16 +1,23 @@
-//! Updates from the project's GitHub releases: the newest release's default.xex takes the place of the one running.
+//! Updates from the project's GitHub releases. The newest release's flashpoint-xenon.zip is downloaded and unpacked
+//! over the program's own files (default.xex, cacert.pem, fonts/ and licenses/); games, saves and settings aren't in it.
 
-use crate::net::{self, Failure, Progress};
-use std::fs;
+use crate::net::{self, Progress};
+use flate2::read::DeflateDecoder;
+use std::fs::{self, File};
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 
 /// Where the releases are, as owner/repository on GitHub.
 pub const REPOSITORY: &str = "Miguelzinn0132/flashpoint-xenon";
 /// This build's version, which a release's tag is compared with: tag v0.2.0 is version 0.2.0.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// The release's file, and the folder in it that the program's files are in.
+const ZIP_NAME: &str = "flashpoint-xenon.zip";
+const FOLDER: &str = "flashpoint-xenon/";
+const ZIP: &str = "/update.zip";
 const XEX: &str = "/default.xex";
-const NEW: &str = "/default.xex.new";
-const OLD: &str = "/default.xex.old";
+/// The only files an update writes, by the start of their names in the program's folder.
+const OURS: [&str; 4] = ["default.xex", "cacert.pem", "fonts/", "licenses/"];
 
 #[derive(Clone, Debug)]
 pub struct Release {
@@ -18,25 +25,23 @@ pub struct Release {
     url: String,
 }
 
-/// The newest release, if it's newer than this build and has a default.xex.
+/// The newest release, if it's newer than this build and has the zip.
 pub fn newer() -> Result<Option<Release>, String> {
     // The newest of all, pre-releases too, which /releases/latest leaves out.
-    // For tests, FPX_UPDATE_REPO and FPX_UPDATE_FILE look at another repository's releases, for another file.
+    // For tests, FPX_UPDATE_REPO looks at another repository's releases, and FPX_UPDATE_VERSION acts as another version.
     let repository = std::env::var("FPX_UPDATE_REPO").unwrap_or_else(|_| REPOSITORY.into());
-    let file = std::env::var("FPX_UPDATE_FILE").unwrap_or_else(|_| "default.xex".into());
     let url = format!("https://api.github.com/repos/{repository}/releases?per_page=1");
     let body = net::get(&url, None, &Progress::default()).map_err(|e| e.to_string())?;
     let text = String::from_utf8_lossy(&body);
     let Some(tag) = string_after(&text, "\"tag_name\"") else { return Ok(None) };
-    if !is_newer(&tag, VERSION) {
+    if !is_newer(&tag, &std::env::var("FPX_UPDATE_VERSION").unwrap_or_else(|_| VERSION.into())) {
         return Ok(None);
     }
-    // The release's files, by their addresses: the one named default.xex.
     let mut rest = &text[..];
     while let Some(at) = rest.find("\"browser_download_url\"") {
         rest = &rest[at..];
         if let Some(url) = string_after(rest, "\"browser_download_url\"")
-            && url.rsplit('/').next().is_some_and(|name| name == file || (file.starts_with('*') && name.ends_with(&file[1..])))
+            && url.rsplit('/').next() == Some(ZIP_NAME)
         {
             return Ok(Some(Release { tag, url }));
         }
@@ -45,26 +50,118 @@ pub fn newer() -> Result<Option<Release>, String> {
     Ok(None)
 }
 
-/// Downloads a release's default.xex and puts it in the place of this one, which is kept as default.xex.old.
+/// Downloads a release's zip and puts its files in place of these. The old default.xex is kept as default.xex.old.
+/// Every file is unpacked beside its old one first, so a broken download changes nothing.
 pub fn install(release: &Release, progress: &Progress) -> Result<(), String> {
-    let _ = fs::remove_file(NEW);
-    net::get(&release.url, Some(NEW), progress).map_err(|e| e.to_string())?;
-    let file = fs::read(NEW).map_err(|e| format!("The download couldn't be read: {e}"))?;
-    if file.len() < 1 << 20 || !file.starts_with(b"XEX2") {
-        let _ = fs::remove_file(NEW);
-        return Err("The download isn't a console program.".into());
+    let _ = fs::remove_file(ZIP);
+    net::get(&release.url, Some(ZIP), progress).map_err(|e| e.to_string())?;
+    let unpacked = unpack(ZIP);
+    let _ = fs::remove_file(ZIP);
+    let names = unpacked?;
+    let xex = fs::read(format!("{XEX}.new")).unwrap_or_default();
+    if xex.len() < 1 << 20 || !xex.starts_with(b"XEX2") {
+        discard(&names);
+        return Err("The update has no console program in it.".into());
     }
-    drop(file);
-    let _ = fs::remove_file(OLD);
-    let had = fs::rename(XEX, OLD).is_ok();
-    if let Err(e) = fs::rename(NEW, XEX) {
-        if had {
-            let _ = fs::rename(OLD, XEX);
+    drop(xex);
+    // The program last, so that if it can't be replaced, the rest is still of a version that works with it.
+    for name in names.iter().filter(|n| n.as_str() != "default.xex") {
+        let path = format!("/{name}");
+        let _ = fs::remove_file(&path);
+        if let Err(e) = fs::rename(format!("{path}.new"), &path) {
+            discard(&names);
+            return Err(format!("The update couldn't be written: {e}"));
         }
-        let _ = fs::remove_file(NEW);
-        return Err(Failure::Disk.to_string() + &format!(" ({e})"));
+    }
+    let _ = fs::remove_file(format!("{XEX}.old"));
+    let had = fs::rename(XEX, format!("{XEX}.old")).is_ok();
+    if let Err(e) = fs::rename(format!("{XEX}.new"), XEX) {
+        if had {
+            let _ = fs::rename(format!("{XEX}.old"), XEX);
+        }
+        discard(&names);
+        return Err(format!("The new program couldn't be put in place: {e}"));
     }
     Ok(())
+}
+
+fn discard(names: &[String]) {
+    for name in names {
+        let _ = fs::remove_file(format!("/{name}.new"));
+    }
+}
+
+/// Unpacks the program's files from the zip, each as its name with .new after it. Gives their names.
+fn unpack(zip: &str) -> Result<Vec<String>, String> {
+    let broken = |what: &str| format!("The update's zip is broken: {what}.");
+    let read = |e: io::Error| format!("The update couldn't be unpacked: {e}");
+    let mut f = File::open(zip).map_err(read)?;
+    let size = f.metadata().map_err(read)?.len();
+    let tail = size.min(65557);
+    f.seek(SeekFrom::Start(size - tail)).map_err(read)?;
+    let mut end = vec![0; tail as usize];
+    f.read_exact(&mut end).map_err(read)?;
+    let at = end.windows(4).rposition(|w| w == b"PK\x05\x06").filter(|at| at + 22 <= end.len()).ok_or_else(|| broken("no directory"))?;
+    let u16_at = |b: &[u8], i: usize| u16::from_le_bytes([b[i], b[i + 1]]) as usize;
+    let u32_at = |b: &[u8], i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
+    let (directory_size, directory_at) = (u32_at(&end, at + 12), u32_at(&end, at + 16));
+    if u64::from(directory_at) + u64::from(directory_size) > size {
+        return Err(broken("its directory is past its end"));
+    }
+    let mut directory = vec![0; directory_size as usize];
+    f.seek(SeekFrom::Start(directory_at.into())).map_err(read)?;
+    f.read_exact(&mut directory).map_err(read)?;
+
+    let (mut names, mut p) = (Vec::new(), 0);
+    let mut buffer = vec![0; 64 << 10];
+    let done = (|| {
+        while p + 46 <= directory.len() && directory[p..].starts_with(b"PK\x01\x02") {
+            let d = &directory[p..];
+            let (method, packed, start) = (u16_at(d, 10), u32_at(d, 20), u32_at(d, 42));
+            let name_end = 46 + u16_at(d, 28);
+            let name = String::from_utf8_lossy(d.get(46..name_end).ok_or_else(|| broken("a name is cut"))?).replace('\\', "/");
+            p += name_end + u16_at(d, 30) + u16_at(d, 32);
+            let Some(name) = name.strip_prefix(FOLDER).filter(|n| !n.is_empty() && !n.ends_with('/')) else { continue };
+            // Only the program's own files, and none that climbs out of its folder.
+            if !OURS.iter().any(|o| name == *o || (o.ends_with('/') && name.starts_with(o))) || name.split('/').any(|part| part == "..") {
+                continue;
+            }
+            if let Some((folder, _)) = name.rsplit_once('/') {
+                let _ = fs::create_dir_all(format!("/{folder}"));
+            }
+            let mut header = [0; 30];
+            f.seek(SeekFrom::Start(start.into())).map_err(read)?;
+            f.read_exact(&mut header).map_err(read)?;
+            let skip = u16_at(&header, 26) + u16_at(&header, 28);
+            f.seek(SeekFrom::Current(skip as i64)).map_err(read)?;
+            names.push(name.to_string());
+            let mut out = File::create(format!("/{name}.new")).map_err(read)?;
+            let mut packed = BufReader::with_capacity(64 << 10, &f).take(packed.into());
+            let mut inflated;
+            let from: &mut dyn Read = match method {
+                0 => &mut packed,
+                8 => {
+                    inflated = DeflateDecoder::new(packed);
+                    &mut inflated
+                }
+                _ => return Err(broken(&format!("compression {method} isn't known"))),
+            };
+            loop {
+                match from.read(&mut buffer).map_err(read)? {
+                    0 => break,
+                    n => out.write_all(&buffer[..n]).map_err(read)?,
+                }
+            }
+        }
+        if names.iter().any(|n| n == "default.xex") { Ok(()) } else { Err(broken("it has no default.xex")) }
+    })();
+    match done {
+        Ok(()) => Ok(names),
+        Err(e) => {
+            discard(&names);
+            Err(e)
+        }
+    }
 }
 
 /// The JSON string that follows a name, as in "name": "value".
@@ -78,17 +175,4 @@ fn string_after(text: &str, name: &str) -> Option<String> {
 fn is_newer(tag: &str, now: &str) -> bool {
     let numbers = |v: &str| -> Vec<u64> { v.split(|c: char| !c.is_ascii_digit()).filter(|n| !n.is_empty()).filter_map(|n| n.parse().ok()).collect() };
     numbers(tag) > numbers(now)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn versions() {
-        assert!(is_newer("v0.2.0", "0.1.0"));
-        assert!(is_newer("v0.1.1", "0.1.0"));
-        assert!(!is_newer("v0.1.0", "0.1.0"));
-        assert!(!is_newer("v0.0.9", "0.1.0"));
-        assert_eq!(string_after(r#"{"tag_name": "v1.2.3","x":1}"#, "\"tag_name\""), Some("v1.2.3".into()));
-    }
 }

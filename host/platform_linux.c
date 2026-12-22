@@ -125,7 +125,7 @@ int main(int argc, char **argv) {
 	}
 	const char *env[8] = {"HOME=/"};  // room for all of the list below
 	int n = 1;
-	for (const char *const *e = (const char *const[]){"RUST_LOG", "RUST_BACKTRACE", "FPX_STEADY_POINTER", "FPX_UPDATE_REPO", "FPX_UPDATE_FILE", NULL}; *e; e++)
+	for (const char *const *e = (const char *const[]){"RUST_LOG", "RUST_BACKTRACE", "FPX_STEADY_POINTER", "FPX_UPDATE_REPO", "FPX_UPDATE_VERSION", NULL}; *e; e++)
 		if ((s = getenv(*e))) {
 			char *both = malloc(strlen(*e) + strlen(s) + 2);
 			sprintf(both, "%s=%s", *e, s);

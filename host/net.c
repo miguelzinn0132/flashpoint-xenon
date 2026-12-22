@@ -25,9 +25,15 @@ typedef struct {
 static Body bodies[MAX_BODIES];
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static char certificates_path[512];
+// The certificates built in, used when the file is missing: a default.xex copied on its own still connects.
+extern const char BUILT_IN_CERTIFICATES[], BUILT_IN_CERTIFICATES_END[];
+static bool built_in_certificates;
 
 void net_init(const char *certificates) {
 	snprintf(certificates_path, sizeof certificates_path, "%s", certificates);
+	FILE *f = fopen(certificates_path, "rb");
+	if (f) fclose(f);
+	else built_in_certificates = true, host_log("net: no %s, so the built-in certificates are used", certificates_path);
 	if (curl_global_init(CURL_GLOBAL_DEFAULT)) host_log("curl didn't start");
 }
 
@@ -140,7 +146,12 @@ static U32 http_get(const char *url, U32 path_at, U32 path_bytes, U32 progress_a
 	curl_easy_setopt(curl, CURLOPT_URL, url);
 	curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "http,https");
 	curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
-	curl_easy_setopt(curl, CURLOPT_CAINFO, certificates_path);
+	if (built_in_certificates) {
+		struct curl_blob blob = {(void *)BUILT_IN_CERTIFICATES, (size_t)(BUILT_IN_CERTIFICATES_END - BUILT_IN_CERTIFICATES), CURL_BLOB_NOCOPY};
+		curl_easy_setopt(curl, CURLOPT_CAINFO_BLOB, &blob);
+	} else {
+		curl_easy_setopt(curl, CURLOPT_CAINFO, certificates_path);
+	}
 	curl_easy_setopt(curl, CURLOPT_USERAGENT, AGENT);
 	curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
 	curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);

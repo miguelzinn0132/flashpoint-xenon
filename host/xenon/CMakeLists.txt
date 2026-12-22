@@ -37,7 +37,8 @@ target_include_directories(game PRIVATE "${GAME}" "${W2C2}")
 set(HOST "${PORT}/host")
 add_executable(flashpoint-xenon "${HOST}/data.S" "${HOST}/wasm.c" "${HOST}/wasi.c" "${HOST}/gpu.c" "${HOST}/net.c" "${HOST}/imports.c" "${HOST}/blend.c"
 	"${HOST}/platform_xenon.c" "${HOST}/jit.c" "${HOST}/jit_ppc.c" "${HOST}/jit_check.c" "${PORT}/build/shaders-xenon/shaders.c" "${PORT}/build/shaders-xenon/xenos.c")
-set_source_files_properties("${HOST}/data.S" PROPERTIES OBJECT_DEPENDS "${GAME}/data_name.h")
+set_source_files_properties("${HOST}/data.S" PROPERTIES OBJECT_DEPENDS "${GAME}/data_name.h;${PORT}/assets/cacert.pem"
+	COMPILE_DEFINITIONS "CERTIFICATES_FILE=\"${PORT}/assets/cacert.pem\"")
 set_source_files_properties("${HOST}/platform_xenon.c" PROPERTIES COMPILE_DEFINITIONS "VERSION=\"${VERSION}\"")
 set_source_files_properties("${HOST}/net.c" PROPERTIES COMPILE_DEFINITIONS "BUILD_TIME=${BUILD_TIME}")
 target_compile_options(flashpoint-xenon PRIVATE $<$<COMPILE_LANGUAGE:C>:-O2 ${FLAGS} -std=gnu17 -Wall -Wno-unused-function>)

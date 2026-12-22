@@ -30,11 +30,11 @@ This project isn't affiliated with Flashpoint Archive, Ruffle or Microsoft.
 
 flashpoint-xenon looks for a new release each time it starts, and offers to install it. The download button at the top
 of the launcher, left of Options, checks again: it says whether you have the latest version, and if not, it downloads the
-new release's `default.xex` and puts it in place of yours, which is kept as `default.xex.old`. The new version runs from
-the next start.
+new release's `flashpoint-xenon.zip` and unpacks the program's files over yours (`default.xex`, `cacert.pem`, `fonts/`
+and `licenses/`). Your old `default.xex` is kept as `default.xex.old`. The new version runs from the next start.
 
-You can also update by hand: replace `default.xex` (and `cacert.pem`, `fonts/` and `licenses/`) with the new release's.
-Everything else in the folder is yours and is kept:
+You can also update by hand: copy the new release's `flashpoint-xenon` folder over yours. Everything else in the folder
+is yours and is kept:
 
 | | |
 |---|---|
