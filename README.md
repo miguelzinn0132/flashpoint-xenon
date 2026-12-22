@@ -1,0 +1,144 @@
+# flashpoint-xenon
+
+Play [Flashpoint Archive](https://flashpointarchive.org)'s Flash games on the Xbox 360.
+
+The launcher browses Flashpoint's catalogue of Flash games, downloads the one you pick, and plays it with
+[Ruffle](https://github.com/ruffle-rs/ruffle), the open-source Flash Player emulator, running natively on the console.
+
+> **Early beta.** flashpoint-xenon is still in an early stage. Some games may crash, run slowly, or not work at all, and
+> the launcher may have bugs. Reports are welcome in the [issues](../../issues).
+
+This project isn't affiliated with Flashpoint Archive, Ruffle or Microsoft.
+
+## What you need
+
+- An Xbox 360 that runs unsigned code (RGH or JTAG) and a way to launch `.xex` files, such as Aurora or a dashboard like
+  it.
+- A network connection on the console for the catalogue and for downloading games. Installed games play offline, except
+  for any file a game's download lacks; those are fetched once and kept.
+- A USB drive or the hard disk, with some space for the games you install.
+
+## Installing
+
+1. Download `flashpoint-xenon.zip` from the [releases](../../releases) page.
+2. Unzip it and copy the `flashpoint-xenon` folder to the console, for example to `USB0:\Games\flashpoint-xenon`.
+3. Launch `default.xex` from your dashboard.
+
+### Updating
+
+flashpoint-xenon looks for a new release each time it starts, and offers to install it. The download button at the top
+of the launcher, left of Options, checks again: it says whether you have the latest version, and if not, it downloads the
+new release's `default.xex` and puts it in place of yours, which is kept as `default.xex.old`. The new version runs from
+the next start.
+
+You can also update by hand: replace `default.xex` (and `cacert.pem`, `fonts/` and `licenses/`) with the new release's.
+Everything else in the folder is yours and is kept:
+
+| | |
+|---|---|
+| `games/` | Installed games |
+| `saves/` | The games' saved data |
+| `settings.txt` | Your options, controls, favorites, and when and for how long you played each game |
+| `cache/` | Cover pictures and screenshots; safe to delete |
+
+## Using it
+
+### The launcher
+
+| Button | Does |
+|---|---|
+| A | Play the chosen game, downloading it first if needed |
+| X | The chosen game's menu |
+| Y | Search; in the on-screen keyboard, LB and RB move the cursor. Y on the search bar clears the search |
+| LB, RB | A page up or down |
+| Right stick | Scroll the game's details |
+| Right stick press, or Right from the last column | Choose a tag, series, publisher, play mode or language in the details; A lists the games with it, B goes back |
+| Up, from the first row | Sorting, the list's filter (all games, installed, favorites, or one of Flashpoint's collections), updates, and Options |
+| Select or Start | Options for every game |
+
+A game's details show its information from Flashpoint, its size, and when you last played it and for how long.
+
+A game's menu (X) has: Play, Add to favorites, Controls, Graphics, Delete save, Remove from the console.
+
+Games marked as not safe for work stay hidden until "Show NSFW games" is turned on in Options, and then have an 18
+badge on their picture.
+
+### In a game
+
+Select opens the game's menu: Resume, Controls, Graphics, Type with a keyboard, Restart game, Exit game. LB and RB pressed
+together open the keyboard straight away; the game gets the text when you choose Done, and B goes back to the game.
+
+**Graphics** has the Flash Player quality (Low has no anti-aliasing, Medium 2x, High 4x), an FPS counter (for every game),
+and the ActionScript 3 engine: the recompiler (the default, and faster) or the interpreter. Changing the engine while a
+game is running applies the next time it starts.
+
+### Controls
+
+Each controller button sends a key or a mouse click to the game. The defaults:
+
+| Controller | Game | Controller | Game |
+|---|---|---|---|
+| Left stick | W A S D | Right stick | Mouse pointer |
+| D-pad | Arrow keys | Start | Enter |
+| RT, right stick press | Left click | A | Space |
+| B | Ctrl | X | Z |
+| Y | X | LB | Shift |
+| RB | C | LT | Esc |
+| Left stick press | P | | |
+
+Any button can be changed to any key, a click, or nothing, and the left stick to the arrow keys or the mouse. Each player
+also has a mouse speed. Changes made from a game's menu apply to that game only; changes from the launcher's Options apply
+to every game, except for buttons a game has changed itself.
+
+Up to four controllers can play at once, each with its own player's controls; LB and RB switch between Players 1 to 4 on
+the Controls page. For two players on one keyboard, as in Fireboy and Watergirl, set Player 2's left stick to the arrow
+keys. Any controller can use the launcher and the menus.
+
+## Limits
+
+- Speed: most games made for Flash Player run well, but heavy ones run slower than on a PC. Games that draw their whole
+  screen in software, or that run a lot of physics (Crush the Castle at the start of a level), can be slow.
+- Memory: the console has 512 MB in all. A game that keeps a very large number of pictures, such as Zombotron, can run
+  out and close.
+- Not supported: Stage3D, Pixel Bender, filters (glow, blur, drop shadow), and the Overlay, Hard Light and Difference
+  blend modes. Darken is drawn as Multiply.
+- Only Flash games, and only those whose files are in Flashpoint's download or on its legacy server. Games never reach the
+  live web, so online features and multiplayer don't connect.
+
+## Building
+
+The port runs Ruffle and the launcher (`player/`, in Rust) as WebAssembly, turned into C by
+[w2c2](https://github.com/turbolent/w2c2), and compiled for the console with the xsdk toolchain, together with a small host
+(`host/`, in C) for graphics through vulkan4xenon, sound, controllers, files and HTTPS. The same host also builds for
+Linux, to test on a PC.
+
+You need:
+
+- Rust 1.100.1 with the `wasm32-wasip1-threads` target
+- [w2c2](https://github.com/turbolent/w2c2) and [wabt](https://github.com/WebAssembly/wabt)
+- xsdk and its GCC, and vulkan4xenon
+
+`tools/build.sh` looks for them in `~/Tools` and `~/Git`; set `W2C2`, `WABT`, `XSDK` and `V4X` to use other places.
+
+    tools/fetch.sh            # Ruffle, gc-arena, curl and Mbed TLS at the right versions, with this project's patches
+    tools/build.sh net
+    tools/build.sh shaders
+    tools/build.sh wasm
+    tools/build.sh gen
+    tools/build.sh xenon      # or pc, for the Linux build
+    tools/stage.sh            # gathers build/stage/flashpoint-xenon, the folder to copy to the console
+
+### The recompiler
+
+ActionScript 3 that runs often is compiled to PowerPC machine code while the game runs (`host/jit_ppc.c`, with Ruffle's
+`core/src/avm2/jit.rs`); everything else runs in Ruffle's interpreter. ActionScript 1 and 2 always use the interpreter.
+
+
+## Licences
+
+flashpoint-xenon is free software under the GNU General Public License, version 2 or (at your option) any later version;
+see [LICENSE](LICENSE).
+
+It's built on Ruffle, curl, Mbed TLS and other projects, each under its own licence. [THIRD_PARTY.md](THIRD_PARTY.md)
+lists them, and explains why a release's `default.xex` is distributed under GPL version 3. A release's `licenses/` folder
+has every licence text, including each Rust crate's (`tools/licenses.py` gathers them).

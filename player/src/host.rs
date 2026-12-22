@@ -1,0 +1,266 @@
+//! The C host's calls (host/*.c).
+
+#[link(wasm_import_module = "fx")]
+unsafe extern "C" {
+    safe fn running() -> u32;
+    safe fn free_mb() -> u32;
+    fn pad_read(index: u32, to: *mut i32) -> u32;
+    fn audio_queue(samples: *const f32, frames: u32);
+    safe fn texture_create(w: u32, h: u32) -> u32;
+    safe fn texture_destroy(id: u32);
+    fn texture_write(id: u32, x: u32, y: u32, w: u32, h: u32, data: *const u8, pitch: u32);
+    #[link_name = "yuv_to_rgba"]
+    fn convert_yuv(y: *const u8, u: *const u8, v: *const u8, w: u32, h: u32, to: *mut u8);
+    fn texture_read(id: u32, x: u32, y: u32, w: u32, h: u32, to: *mut u8) -> u32;
+    fn mesh_create(vertices: *const u32, count: u32, indices: *const u32, indices: u32) -> u32;
+    safe fn mesh_destroy(id: u32);
+    safe fn set_samples(count: u32);
+    fn execute(words: *const u32, count: u32);
+    safe fn present();
+    #[cfg(feature = "probe")]
+    fn ticks() -> u64;
+    fn blend_rows(to: *mut u32, to_pitch: u32, from: *const u32, from_pitch: u32, w: u32, h: u32, opaque: u32);
+    fn jit_compile(asked: *const u32, entries: *mut u32) -> u32;
+    fn jit_run(entry: u32, frame: *mut u8, used: u32, branches: *mut u32) -> u64;
+    fn jit_reset(layout: *const u32, functions: *const u32);
+    fn jit_called(place: u32, entry: u32);
+    safe fn jit_used() -> u32;
+    fn http_get(url: *const u8, url_len: u32, path: *const u8, path_len: u32, progress: *const u32, handle: *mut u32) -> i32;
+    safe fn http_size(handle: u32) -> u32;
+    fn http_take(handle: u32, to: *mut u8);
+}
+
+/// Has Ruffle blend pictures with the host's code.
+pub fn blend_natively() {
+    ruffle_core::set_blend_rows(blend_rows);
+    #[cfg(feature = "probe")]
+    ruffle_core::probe::set_clock(ticks);
+}
+
+/// Whether the game that starts next is recompiled.
+pub fn recompile(on: bool) {
+    ruffle_core::set_recompiler(on.then_some(ruffle_core::Machine { compile: jit_compile, run: jit_run, reset: jit_reset, called: jit_called }));
+}
+/// What the recompiler has done, for the log, if it's on.
+pub fn recompiled() -> Option<String> {
+    ruffle_core::recompiler_stats().map(|(done, refused)| {
+        format!("{done} methods recompiled to {} KB, {refused} couldn't be", jit_used() / 1024)
+    })
+}
+
+pub fn is_running() -> bool {
+    running() != 0
+}
+
+/// A controller: sticks from -1 to 1 with down positive, triggers from 0 to 1, and buttons as bits.
+#[derive(Clone, Copy, Default)]
+pub struct Pad {
+    pub left: (f32, f32),
+    pub right: (f32, f32),
+    pub triggers: (f32, f32),
+    pub buttons: u32,
+}
+pub mod button {
+    pub const A: u32 = 1;
+    pub const B: u32 = 1 << 1;
+    pub const X: u32 = 1 << 2;
+    pub const Y: u32 = 1 << 3;
+    pub const BACK: u32 = 1 << 4;
+    pub const START: u32 = 1 << 6;
+    pub const LS: u32 = 1 << 7;
+    pub const RS: u32 = 1 << 8;
+    pub const LB: u32 = 1 << 9;
+    pub const RB: u32 = 1 << 10;
+    pub const UP: u32 = 1 << 11;
+    pub const DOWN: u32 = 1 << 12;
+    pub const LEFT: u32 = 1 << 13;
+    pub const RIGHT: u32 = 1 << 14;
+    // The host has no more; input.rs adds the triggers.
+    pub const LT: u32 = 1 << 15;
+    pub const RT: u32 = 1 << 16;
+}
+
+/// The four controllers, apart and as one.
+#[derive(Clone, Copy, Default)]
+pub struct Pads {
+    pub each: [Pad; 4],
+    pub all: Pad,
+}
+impl std::ops::Deref for Pads {
+    type Target = Pad;
+    fn deref(&self) -> &Pad {
+        &self.all
+    }
+}
+pub fn read_pads() -> Pads {
+    let stick = |x: i32, y: i32| {
+        let (x, y) = (x as f32 / 32767.0, y as f32 / 32767.0);
+        let length = (x * x + y * y).sqrt();
+        const DEAD: f32 = 0.24;
+        if length < DEAD {
+            return (0.0, 0.0);
+        }
+        let scale = ((length - DEAD) / (1.0 - DEAD)).min(1.0) / length;
+        (x * scale, y * scale)
+    };
+    let mut pads = Pads::default();
+    for index in 0..4 {
+        let mut state = [0i32; 7];
+        if unsafe { pad_read(index as u32, state.as_mut_ptr()) } == 0 {
+            continue;
+        }
+        let pad = &mut pads.each[index];
+        *pad = Pad {
+            left: stick(state[0], state[1]),
+            right: stick(state[2], state[3]),
+            triggers: (state[4] as f32 / 32767.0, state[5] as f32 / 32767.0),
+            buttons: state[6] as u32,
+        };
+        if pad.triggers.0 > 0.4 {
+            pad.buttons |= button::LT;
+        }
+        if pad.triggers.1 > 0.4 {
+            pad.buttons |= button::RT;
+        }
+        let all = &mut pads.all;
+        let larger = |a: (f32, f32), b: (f32, f32)| if b.0.hypot(b.1) > a.0.hypot(a.1) { b } else { a };
+        all.left = larger(all.left, pad.left);
+        all.right = larger(all.right, pad.right);
+        all.triggers = (all.triggers.0.max(pad.triggers.0), all.triggers.1.max(pad.triggers.1));
+        all.buttons |= pad.buttons;
+    }
+    pads
+}
+
+pub const AUDIO_FRAMES: usize = 256;
+/// Queues stereo samples at 48 kHz, waiting for room.
+pub fn play(samples: &[f32; AUDIO_FRAMES * 2]) {
+    unsafe { audio_queue(samples.as_ptr(), AUDIO_FRAMES as u32) }
+}
+
+pub fn screen_samples(count: u32) {
+    set_samples(count);
+}
+pub fn run(words: &[u32]) {
+    if !words.is_empty() {
+        unsafe { execute(words.as_ptr(), words.len() as u32) }
+    }
+}
+pub fn show() {
+    present();
+}
+
+/// A texture of premultiplied RGBA. Its number is 0 if there was no room, and draws of it are skipped.
+#[derive(Debug)]
+pub struct Texture {
+    pub id: u32,
+    pub w: u32,
+    pub h: u32,
+}
+/// The most memory that was ever in use, without textures; it never shrinks.
+/// How many MB the console has free, the game's memory and pictures being out of it already.
+pub fn memory_free_mb() -> u32 {
+    free_mb()
+}
+pub fn memory_used() -> usize {
+    std::arch::wasm32::memory_size::<0>() << 16
+}
+thread_local!(static TEXTURE_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+/// What all textures take now.
+pub fn texture_bytes() -> usize {
+    TEXTURE_BYTES.get()
+}
+impl Texture {
+    pub fn new(w: u32, h: u32) -> Self {
+        let t = Self { id: texture_create(w, h), w, h };
+        TEXTURE_BYTES.set(TEXTURE_BYTES.get() + t.bytes());
+        t
+    }
+    /// About what it takes: the console pads each side to 32.
+    fn bytes(&self) -> usize {
+        if self.id == 0 { 0 } else { self.w.next_multiple_of(32) as usize * self.h.next_multiple_of(32) as usize * 4 }
+    }
+    pub fn with_pixels(w: u32, h: u32, rgba: &[u8]) -> Self {
+        let t = Self::new(w, h);
+        t.write(0, 0, w, h, rgba, w * 4);
+        t
+    }
+    /// `rgba` starts at the rectangle's first pixel, its rows `pitch` bytes apart.
+    pub fn write(&self, x: u32, y: u32, w: u32, h: u32, rgba: &[u8], pitch: u32) {
+        if self.id == 0 || w == 0 || h == 0 {
+            return;
+        }
+        assert!(rgba.len() >= ((h - 1) * pitch + w * 4) as usize, "a write past its pixels");
+        unsafe { texture_write(self.id, x, y, w, h, rgba.as_ptr(), pitch) }
+    }
+    /// Writes a part of the whole picture that `rgba` is, out to the grid of 8 on which the console's GPU copies by
+    /// itself: off it the CPU does, at some 40 MB/s.
+    pub fn write_part(&self, x: u32, y: u32, w: u32, h: u32, rgba: &[u8]) {
+        if w == 0 || h == 0 {
+            return;
+        }
+        let (left, top) = (x & !7, y & !7);
+        let (right, bottom) = ((x + w).next_multiple_of(8).min(self.w), (y + h).next_multiple_of(8).min(self.h));
+        let start = (top as usize * self.w as usize + left as usize) * 4;
+        self.write(left, top, right - left, bottom - top, &rgba[start..], self.w * 4);
+    }
+    pub fn read(&self, x: u32, y: u32, w: u32, h: u32) -> Vec<u8> {
+        let mut out = vec![0u8; (w * h * 4) as usize];
+        if self.id != 0 && !out.is_empty() {
+            unsafe { texture_read(self.id, x, y, w, h, out.as_mut_ptr()) };
+        }
+        out
+    }
+}
+impl Drop for Texture {
+    fn drop(&mut self) {
+        if self.id != 0 {
+            TEXTURE_BYTES.set(TEXTURE_BYTES.get() - self.bytes());
+            texture_destroy(self.id);
+        }
+    }
+}
+
+/// Vertices of x, y and a colour's four bytes, with triangles of them.
+#[derive(Debug)]
+pub struct Mesh {
+    pub id: u32,
+}
+impl Mesh {
+    pub fn new(vertices: &[[u32; 3]], indices: &[u32]) -> Self {
+        let id = unsafe { mesh_create(vertices.as_ptr().cast(), vertices.len() as u32, indices.as_ptr(), indices.len() as u32) };
+        Self { id }
+    }
+}
+impl Drop for Mesh {
+    fn drop(&mut self) {
+        if self.id != 0 {
+            mesh_destroy(self.id);
+        }
+    }
+}
+
+/// Blocks until the body is in, or in the file at `path`. Gives the HTTP status, or the host's error below 0.
+/// `progress` is bytes so far, bytes in all, and 1 to stop.
+pub fn get(url: &str, path: Option<&str>, progress: &[std::sync::atomic::AtomicU32; 3]) -> (i32, Vec<u8>) {
+    let mut handle = 0;
+    let path = path.unwrap_or("");
+    let status = unsafe {
+        http_get(url.as_ptr(), url.len() as u32, path.as_ptr(), path.len() as u32, progress.as_ptr().cast(), &mut handle)
+    };
+    let mut body = Vec::new();
+    if handle != 0 {
+        body = vec![0; http_size(handle) as usize];
+        unsafe { http_take(handle, body.as_mut_ptr()) };
+    }
+    (status, body)
+}
+
+/// A video's frame of planar YUV 4:2:0 into RGBA, natively: on any thread, as it only touches what it's given.
+pub fn yuv_to_rgba(w: u32, h: u32, yuv: &[u8], rgba: &mut [u8]) {
+    let (luma, chroma) = ((w * h) as usize, (w.div_ceil(2) * h.div_ceil(2)) as usize);
+    assert!(yuv.len() >= luma + 2 * chroma && rgba.len() >= luma * 4, "a frame past its pixels");
+    if luma > 0 {
+        unsafe { convert_yuv(yuv.as_ptr(), yuv[luma..].as_ptr(), yuv[luma + chroma..].as_ptr(), w, h, rgba.as_mut_ptr()) }
+    }
+}

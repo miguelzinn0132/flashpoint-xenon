@@ -1,0 +1,200 @@
+//! flashpoint-xenon: Flashpoint Archive's Flash games on the Xbox 360, played by Ruffle.
+
+mod alloc;
+mod catalog;
+mod game;
+mod gfx;
+mod host;
+mod keys;
+mod library;
+mod menu;
+mod net;
+mod renderer;
+mod settings;
+mod stamp;
+mod text;
+mod ui;
+mod update;
+mod video;
+
+use game::Session;
+use gfx::{HEIGHT, Pass, WIDTH};
+use host::{Pad, button::*};
+use menu::{Menu, Outcome};
+use std::time::{Duration, Instant};
+use ui::{Action, Browser, Canvas};
+
+/// Buttons newly down, with the directions repeating while held. The left stick counts as the D-pad.
+#[derive(Default)]
+struct Presses {
+    held: u32,
+    since: Option<Instant>,
+}
+impl Presses {
+    fn next(&mut self, pad: &Pad) -> u32 {
+        let mut now = pad.buttons;
+        let (x, y) = pad.left;
+        if x.abs() > y.abs() {
+            now |= if x < -0.5 { LEFT } else if x > 0.5 { RIGHT } else { 0 };
+        } else {
+            now |= if y < -0.5 { UP } else if y > 0.5 { DOWN } else { 0 };
+        }
+        let mut pressed = now & !self.held;
+        const REPEATING: u32 = UP | DOWN | LEFT | RIGHT | LB | RB;
+        if pressed & REPEATING != 0 {
+            self.since = Some(Instant::now() + Duration::from_millis(380));
+        } else if now & REPEATING != 0 && self.since.is_some_and(|t| t <= Instant::now()) {
+            pressed |= now & REPEATING;
+            self.since = Some(Instant::now() + Duration::from_millis(75));
+        }
+        self.held = now;
+        pressed
+    }
+}
+
+fn show(canvas: &mut Canvas, mut words: Vec<u32>, pass: Pass, clear: [f32; 4]) {
+    pass.finish(0, Some(clear), &mut words);
+    host::run(&words);
+    host::show();
+    canvas.text.end_frame();
+}
+
+/// Plays until the player goes back. What went wrong, if it couldn't start.
+fn play(id: &str, title: &str, canvas: &mut Canvas, workers: &net::Workers, speaker: &game::Speaker, settings: &mut settings::Settings) -> Result<(), String> {
+    'restart: loop {
+        for _ in 0..2 {
+            let mut pass = Pass::new(WIDTH, HEIGHT);
+            canvas.loading(&mut pass, title, "Starting...      Select opens the menu");
+            show(canvas, Vec::new(), pass, [0.0, 0.0, 0.0, 1.0]);
+        }
+        let mut session = Session::start(id, workers, speaker, settings)?;
+        // Played now; the time is counted while the menu is closed, and kept a minute at a time and at the end.
+        settings.add_playtime(id, 0);
+        let mut ran = Duration::ZERO;
+        let (mut presses, mut menu, mut last) = (Presses { held: u32::MAX, since: None }, None::<Menu>, Instant::now());
+        let mut pointer_shown = [false; keys::PLAYERS];
+        let mut fps_shown = 0;
+        let steady = std::env::var_os("FPX_STEADY_POINTER").is_some();
+        while host::is_running() {
+            let pad = host::read_pads();
+            let pressed = presses.next(&pad);
+            // A test's controller script counts frames, so the pointer does too.
+            let step = last.elapsed();
+            let dt = if steady { 1.0 / 60.0 } else { step.as_secs_f32().min(0.1) };
+            last = Instant::now();
+            if menu.is_none() {
+                ran += step.min(Duration::from_secs(1));
+                if ran >= Duration::from_secs(60) {
+                    settings.add_playtime(id, 60);
+                    ran -= Duration::from_secs(60);
+                }
+            }
+            let mut draw = true;
+            if let Some(open) = &mut menu {
+                let outcome = open.input(pressed, settings);
+                session.configure(id, settings);
+                let resume = match outcome {
+                    Outcome::Restart => {
+                        settings.add_playtime(id, ran.as_secs());
+                        continue 'restart;
+                    }
+                    Outcome::Exit => {
+                        settings.add_playtime(id, ran.as_secs());
+                        return Ok(());
+                    }
+                    Outcome::Type(text) => {
+                        session.type_text(text);
+                        true
+                    }
+                    outcome => outcome == Outcome::Close,
+                };
+                if resume {
+                    session.pause(false);
+                    menu = None;
+                }
+            } else if pressed & BACK != 0 {
+                session.pause(true);
+                menu = Some(Menu::running(id, title));
+            } else if pressed & (LB | RB) != 0 && pad.buttons & (LB | RB) == LB | RB {
+                session.pause(true);
+                menu = Some(Menu::keyboard(id, title));
+            } else {
+                let before = session.pointers;
+                session.input(&pad, dt);
+                let visible = session.pointed.map(|t| t.is_some_and(|t| t.elapsed() < Duration::from_secs(4)));
+                draw = session.tick() || before != session.pointers || visible != pointer_shown;
+                draw |= settings.show_fps && session.fps() != fps_shown;
+                pointer_shown = visible;
+            }
+            if !draw {
+                std::thread::sleep(Duration::from_millis(2));
+                continue;
+            }
+            let frame = session.render();
+            let mut pass = Pass::new(WIDTH, HEIGHT);
+            pass.words = frame.draws;
+            pass.no_scissor();
+            if settings.show_fps {
+                fps_shown = session.fps();
+                canvas.fps(&mut pass, fps_shown);
+            }
+            if let Some(menu) = &menu {
+                menu.draw(canvas, &mut pass, settings);
+            } else {
+                // The last to move on top.
+                let mut shown: Vec<usize> = (0..keys::PLAYERS).filter(|&n| pointer_shown[n]).collect();
+                shown.sort_by_key(|&n| session.pointed[n]);
+                for n in shown {
+                    canvas.pointer(&mut pass, session.pointers[n].0, session.pointers[n].1, ui::POINTERS[n]);
+                }
+            }
+            show(canvas, frame.before, pass, frame.clear);
+        }
+        settings.add_playtime(id, ran.as_secs());
+        return Ok(());
+    }
+}
+
+#[global_allocator]
+static BLOCKS: alloc::Blocks = alloc::Blocks;
+
+fn main() {
+    alloc::keep_blocks();
+    host::blend_natively();
+    let mut settings = settings::Settings::load();
+    let workers = net::Workers::new();
+    let speaker = game::speaker();
+    let mut canvas = Canvas::new();
+    let mut browser = Browser::new(workers.clone(), &settings);
+    let mut presses = Presses::default();
+
+    // For tests: --play <id> starts a game, downloading it first if need be.
+    let args: Vec<String> = std::env::args().collect();
+    let mut wanted = args.iter().position(|a| a == "--play").and_then(|i| args.get(i + 1)).map(|id| {
+        catalog::Entry { id: id.clone(), title: "Test".into(), developer: String::new(), extreme: false }
+    });
+    while host::is_running() {
+        let pad = host::read_pads();
+        let pressed = presses.next(&pad);
+        browser.input(pressed, pad.right.1 * 12.0, &mut settings);
+        if let Some(entry) = wanted.take() {
+            browser.begin(entry);
+        }
+        let action = browser.update(&settings);
+        if let Action::Quit = action {
+            return;
+        }
+        if let Action::Play(entry) = action {
+            browser.rest();
+            if let Err(e) = play(&entry.id, &entry.title, &mut canvas, &workers, &speaker, &mut settings) {
+                browser.notice(&entry.title, &e);
+            }
+            // The launcher's own, after the game's quality.
+            host::screen_samples(4);
+            presses.held = u32::MAX;
+        }
+        let mut pass = Pass::new(WIDTH, HEIGHT);
+        browser.draw(&mut canvas, &mut pass, &settings);
+        show(&mut canvas, Vec::new(), pass, [0.0, 0.0, 0.0, 1.0]);
+    }
+}

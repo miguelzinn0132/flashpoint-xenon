@@ -1,0 +1,57 @@
+// The "fx" imports that go straight to the platform.
+#include <pthread.h>
+
+#include "host.h"
+
+// Lines from the game's stderr, which comes in pieces, one for each part of what's printed.
+void host_log_text(const char *text, size_t bytes) {
+	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+	static char line[480];
+	static size_t length;
+	pthread_mutex_lock(&lock);
+	for (; bytes; bytes--, text++) {
+		if (*text != '\n') line[length++] = *text;
+		if (*text == '\n' || length == sizeof line - 1) {
+			line[length] = 0;
+			host_log("%s", line);
+			length = 0;
+		}
+	}
+	pthread_mutex_unlock(&lock);
+}
+
+#ifdef PROFILE
+// For the probe of the debug build (Ruffle's core/src/probe.rs), in whatever unit is quick to read.
+#include <time.h>
+U64 import_ticks(wasmModuleInstance *i) {
+	(void)i;
+#ifdef _ARCH_PPC
+	return __builtin_ppc_get_timebase();
+#else
+	struct timespec t;
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return (U64)t.tv_sec * 1000000000 + (U64)t.tv_nsec;
+#endif
+}
+#endif
+
+U32 import_running(wasmModuleInstance *i) { (void)i; return platform_running(); }
+U32 import_free_mb(wasmModuleInstance *i) { (void)i; return platform_free_mb(0); }
+U32 import_pad_read(wasmModuleInstance *i, U32 index, U32 p) {
+	(void)i;
+	int32_t state[7];
+	bool there = platform_pad(index, state);
+	if (!there) return 0;
+	for (int n = 0; n < 7; n++) wr32(p + 4 * n, (uint32_t)state[n]);
+	return 1;
+}
+void import_audio_queue(wasmModuleInstance *i, U32 p, U32 frames) {
+	(void)i;
+	float samples[512];
+	if (frames > 256) host_fail("audio_queue: %u frames", frames);
+	for (U32 n = 0; n < frames * 2; n++) {
+		uint32_t v = rd32(p + 4 * n);
+		memcpy(&samples[n], &v, 4);
+	}
+	platform_audio(samples, frames);
+}

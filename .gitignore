@@ -1,0 +1,6 @@
+/build/
+/third_party/
+__pycache__/
+# Personal testing tools, kept out of the repository (see personal/README.txt)
+/personal/
+/remote connection/

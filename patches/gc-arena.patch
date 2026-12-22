@@ -1,0 +1,24 @@
+--- a/src/context.rs
++++ b/src/context.rs
+@@ -289,8 +289,12 @@
+         }
+ 
+         let mut has_slept = false;
++        // The debt is some twenty operations with numbers, which cost more than most steps do. So it isn't looked at
++        // after each.
++        let mut steps = 0u32;
+ 
+         loop {
++            steps += 1;
+             match cx.phase {
+                 Phase::Sleep => {
+                     has_slept = true;
+@@ -346,7 +350,7 @@
+                 Phase::Drop => unreachable!(),
+             }
+ 
+-            if run_until == RunUntil::PayDebt && !(cx.metrics.allocation_debt() > 0.0) {
++            if run_until == RunUntil::PayDebt && steps % 32 == 0 && !(cx.metrics.allocation_debt() > 0.0) {
+                 break;
+             }
+         }
