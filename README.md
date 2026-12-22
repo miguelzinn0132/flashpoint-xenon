@@ -8,6 +8,8 @@ The launcher browses Flashpoint's catalogue of Flash games, downloads the one yo
 > **Early beta.** flashpoint-xenon is still in an early stage. Some games may crash, run slowly, or not work at all, and
 > the launcher may have bugs. Reports are welcome in the [issues](../../issues).
 
+See [COMPATIBILITY.md](COMPATIBILITY.md) for how well the games tested so far run on a real console.
+
 This project isn't affiliated with Flashpoint Archive, Ruffle or Microsoft.
 
 ## What you need
@@ -95,6 +97,8 @@ the Controls page. For two players on one keyboard, as in Fireboy and Watergirl,
 keys. Any controller can use the launcher and the menus.
 
 ## Limits
+
+For how specific games run, see [COMPATIBILITY.md](COMPATIBILITY.md).
 
 - Speed: most games made for Flash Player run well, but heavy ones run slower than on a PC. Games that draw their whole
   screen in software, or that run a lot of physics (Crush the Castle at the start of a level), can be slow.
