@@ -23,7 +23,7 @@ This project isn't affiliated with Flashpoint Archive, Ruffle or Microsoft.
 ## Installing
 
 1. Download `flashpoint-xenon.zip` from the [releases](../../releases) page.
-2. Unzip it and copy the `flashpoint-xenon` folder to the console, for example to `USB0:\Games\flashpoint-xenon`.
+2. Unzip it and copy the `flashpoint-xenon` folder to the console.
 3. Launch `default.xex` from your dashboard.
 
 ### Updating
