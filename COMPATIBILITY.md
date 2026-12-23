@@ -10,14 +10,16 @@ so a game not listed here may work fine or not at all; reports of games not on t
 | 🟠 **Issues** | Starts, but big problems get in the way: very slow, broken parts, crashes later on. |
 | 🔴 **Broken** | Crashes, doesn't start, or can't be played. |
 
-**19 games tested:** 🟢 Perfect 8, 🟡 Playable 6, 🟠 Issues 3, 🔴 Broken 2
+**21 games tested:** 🟢 Perfect 10, 🟡 Playable 6, 🟠 Issues 3, 🔴 Broken 2
 
 | Game | Rating | Notes | AS3 engine | Tested on |
 |---|---|---|---|---|
 | Alien Hominid | 🟢 Perfect |  |  | v0.1.0 2026-12-22 |
+| Bloons TD 4 | 🟢 Perfect |  |  | v0.1.1 2026-12-23 |
 | Bowman | 🟢 Perfect |  |  | v0.1.0 2026-12-22 |
 | Dad'n Me | 🟢 Perfect | Runs great most of the time with only some minor slow downs |  | v0.1.0 2026-12-22 |
 | Dino Run | 🟢 Perfect | Full speed 50 fps |  | v0.1.0 2026-12-22 |
+| Doctor Who: The Last Dalek | 🟢 Perfect | Full speed |  | v0.1.1 2026-12-23 |
 | Fireboy & Watergirl in The Forest Temple | 🟢 Perfect |  |  | v0.1.0 2026-12-22 |
 | Interactive Buddy | 🟢 Perfect | only minor slow downs if theres too much objects on the screen or too much physics being calculated |  | v0.1.0 2026-12-22 |
 | Portal: The Flash Version | 🟢 Perfect | Runs at full speed |  | v0.1.0 2026-12-22 |
