@@ -19,7 +19,7 @@ so a game not listed here may work fine or not at all; reports of games not on t
 | Bloons TD 4 | 🟢 Perfect |  |  | v0.1.1 2026-12-23 |
 | Bowman | 🟢 Perfect |  |  | v0.1.0 2026-12-22 |
 | Dad'n Me | 🟢 Perfect | Runs great most of the time with only some minor slow downs |  | v0.1.0 2026-12-22 |
-| Dino Run | 🟢 Perfect | Full speed 50 fps |  | v0.1.0 2026-12-22 |
+| Dino Run | 🟢 Perfect | Full speed 50 fps | Recompiler | v0.1.0 2026-12-23 |
 | Doctor Who: The Last Dalek | 🟢 Perfect | Full speed |  | v0.1.1 2026-12-23 |
 | Effing Worms | 🟢 Perfect |  |  | v0.1.1 2026-12-23 |
 | Escaping the Prison | 🟢 Perfect |  |  | v0.1.1 2026-12-23 |
@@ -29,14 +29,14 @@ so a game not listed here may work fine or not at all; reports of games not on t
 | Portal: The Flash Version | 🟢 Perfect | Runs at full speed |  | v0.1.0 2026-12-22 |
 | Skull Kid | 🟢 Perfect |  |  | v0.1.1 2026-12-23 |
 | The World's Hardest Game | 🟢 Perfect |  |  | v0.1.0 2026-12-22 |
-| Crush the Castle | 🟡 Playable | When entering a levels the game runs about 7-8 fps, after a couple of seconds the performance go to 60fps but when too much physics is being calculated the performance can go down |  | v0.1.1 2026-12-23 |
+| Crush the Castle | 🟡 Playable | When entering a levels the game runs about 7-8 fps, after a couple of seconds the performance go to 60fps but when too much physics is being calculated the performance can go down | Recompiler | v0.1.1 2026-12-23 |
 | Happy Wheels | 🟡 Playable | Runs at good speed but have some slow downs | Recompiler | v0.1.0 2026-12-22 |
 | House of Dead Ninjas | 🟡 Playable | Runs at full speed most of the time only slowing down when the level style switch |  | v0.1.0 2026-12-22 |
 | Madness: Project Nexus | 🟡 Playable | Runs good but not tested enough to say its perfect |  | v0.1.0 2026-12-22 |
 | Super Mario 63 | 🟡 Playable | Some levels run at full speed 30 fps but some heavier scenes can slow down the console |  | v0.1.0 2026-12-22 |
 | Super Smash Flash | 🟡 Playable | In the matches runs about 25 fps and the game ask for 30 |  | v0.1.0 2026-12-22 |
 | The Fancy Pants Adventures: World 1 | 🟡 Playable | Only some slow downs |  | v0.1.0 2026-12-22 |
-| Earn to Die 2012 | 🟠 Issues | The game's fps come to a crawl when the car hit a zombie |  | v0.1.0 2026-12-22 |
+| Earn to Die 2012 | 🟠 Issues | The game's fps come to a crawl when the car hit a zombie | Recompiler | v0.1.0 2026-12-23 |
 | Super House of Dead Ninjas | 🟠 Issues | The game performance is not good, reaching about 20fps instead of 60 that the game asks for. |  | v0.1.0 2026-12-22 |
 | Zombotron | 🟠 Issues | Most of the levels runs great but it can crash when starting a new level |  | v0.1.0 2026-12-22 |
 | Bloons TD 5 | 🔴 Broken | The xbox doesn't have enough memory to play the game |  | v0.1.0 2026-12-22 |
