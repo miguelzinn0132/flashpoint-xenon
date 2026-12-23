@@ -10,20 +10,26 @@ so a game not listed here may work fine or not at all; reports of games not on t
 | 🟠 **Issues** | Starts, but big problems get in the way: very slow, broken parts, crashes later on. |
 | 🔴 **Broken** | Crashes, doesn't start, or can't be played. |
 
-**21 games tested:** 🟢 Perfect 10, 🟡 Playable 6, 🟠 Issues 3, 🔴 Broken 2
+**26 games tested:** 🟢 Perfect 15, 🟡 Playable 7, 🟠 Issues 3, 🔴 Broken 1
 
 | Game | Rating | Notes | AS3 engine | Tested on |
 |---|---|---|---|---|
+| Abobo's Big Adventure | 🟢 Perfect |  |  | v0.1.1 2026-12-23 |
 | Alien Hominid | 🟢 Perfect |  |  | v0.1.0 2026-12-22 |
 | Bloons TD 4 | 🟢 Perfect |  |  | v0.1.1 2026-12-23 |
 | Bowman | 🟢 Perfect |  |  | v0.1.0 2026-12-22 |
 | Dad'n Me | 🟢 Perfect | Runs great most of the time with only some minor slow downs |  | v0.1.0 2026-12-22 |
 | Dino Run | 🟢 Perfect | Full speed 50 fps |  | v0.1.0 2026-12-22 |
 | Doctor Who: The Last Dalek | 🟢 Perfect | Full speed |  | v0.1.1 2026-12-23 |
+| Effing Worms | 🟢 Perfect |  |  | v0.1.1 2026-12-23 |
+| Escaping the Prison | 🟢 Perfect |  |  | v0.1.1 2026-12-23 |
 | Fireboy & Watergirl in The Forest Temple | 🟢 Perfect |  |  | v0.1.0 2026-12-22 |
 | Interactive Buddy | 🟢 Perfect | only minor slow downs if theres too much objects on the screen or too much physics being calculated |  | v0.1.0 2026-12-22 |
+| My Friend Pedro | 🟢 Perfect |  |  | v0.1.1 2026-12-23 |
 | Portal: The Flash Version | 🟢 Perfect | Runs at full speed |  | v0.1.0 2026-12-22 |
+| Skull Kid | 🟢 Perfect |  |  | v0.1.1 2026-12-23 |
 | The World's Hardest Game | 🟢 Perfect |  |  | v0.1.0 2026-12-22 |
+| Crush the Castle | 🟡 Playable | When entering a levels the game runs about 7-8 fps, after a couple of seconds the performance go to 60fps but when too much physics is being calculated the performance can go down |  | v0.1.1 2026-12-23 |
 | Happy Wheels | 🟡 Playable | Runs at good speed but have some slow downs | Recompiler | v0.1.0 2026-12-22 |
 | House of Dead Ninjas | 🟡 Playable | Runs at full speed most of the time only slowing down when the level style switch |  | v0.1.0 2026-12-22 |
 | Madness: Project Nexus | 🟡 Playable | Runs good but not tested enough to say its perfect |  | v0.1.0 2026-12-22 |
@@ -34,4 +40,3 @@ so a game not listed here may work fine or not at all; reports of games not on t
 | Super House of Dead Ninjas | 🟠 Issues | The game performance is not good, reaching about 20fps instead of 60 that the game asks for. |  | v0.1.0 2026-12-22 |
 | Zombotron | 🟠 Issues | Most of the levels runs great but it can crash when starting a new level |  | v0.1.0 2026-12-22 |
 | Bloons TD 5 | 🔴 Broken | The xbox doesn't have enough memory to play the game |  | v0.1.0 2026-12-22 |
-| Crush the Castle | 🔴 Broken | The performance make it unplayable |  | v0.1.0 2026-12-22 |
