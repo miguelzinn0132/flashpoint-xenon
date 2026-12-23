@@ -18,15 +18,15 @@ so a game not listed here may work fine or not at all; reports of games not on t
 | Alien Hominid | 🟢 Perfect |  |  | v0.1.0 2026-12-22 |
 | Bloons TD 4 | 🟢 Perfect |  |  | v0.1.1 2026-12-23 |
 | Bowman | 🟢 Perfect |  |  | v0.1.0 2026-12-22 |
-| Dad'n Me | 🟢 Perfect | Runs great most of the time with only some minor slow downs |  | v0.1.0 2026-12-22 |
-| Dino Run | 🟢 Perfect | Full speed 50 fps | Recompiler | v0.1.0 2026-12-23 |
-| Doctor Who: The Last Dalek | 🟢 Perfect | Full speed |  | v0.1.1 2026-12-23 |
+| Dad'n Me | 🟢 Perfect | Runs great most of the time with only some minor slow downs when too much enemies are on the screen |  | v0.1.0 2026-12-23 |
+| Dino Run | 🟢 Perfect |  | Recompiler | v0.1.0 2026-12-23 |
+| Doctor Who: The Last Dalek | 🟢 Perfect |  |  | v0.1.1 2026-12-23 |
 | Effing Worms | 🟢 Perfect |  |  | v0.1.1 2026-12-23 |
 | Escaping the Prison | 🟢 Perfect |  |  | v0.1.1 2026-12-23 |
 | Fireboy & Watergirl in The Forest Temple | 🟢 Perfect |  |  | v0.1.0 2026-12-22 |
 | Interactive Buddy | 🟢 Perfect | only minor slow downs if theres too much objects on the screen or too much physics being calculated |  | v0.1.0 2026-12-22 |
 | My Friend Pedro | 🟢 Perfect |  |  | v0.1.1 2026-12-23 |
-| Portal: The Flash Version | 🟢 Perfect | Runs at full speed |  | v0.1.0 2026-12-22 |
+| Portal: The Flash Version | 🟢 Perfect |  |  | v0.1.0 2026-12-23 |
 | Skull Kid | 🟢 Perfect |  |  | v0.1.1 2026-12-23 |
 | The World's Hardest Game | 🟢 Perfect |  |  | v0.1.0 2026-12-22 |
 | Crush the Castle | 🟡 Playable | When entering a levels the game runs about 7-8 fps, after a couple of seconds the performance go to 60fps but when too much physics is being calculated the performance can go down | Recompiler | v0.1.1 2026-12-23 |
