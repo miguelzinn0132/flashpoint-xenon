@@ -22,11 +22,15 @@ const OURS: [&str; 4] = ["default.xex", "cacert.pem", "fonts/", "licenses/"];
 #[derive(Clone, Debug)]
 pub struct Release {
     pub tag: String,
+    /// What's new in it: its release notes, as plain text.
+    pub notes: String,
+    /// Whether it's newer than this build: if not, only its notes are shown.
+    pub is_newer: bool,
     url: String,
 }
 
-/// The newest release, if it's newer than this build and has the zip.
-pub fn newer() -> Result<Option<Release>, String> {
+/// The newest release with the zip, newer than this build or not.
+pub fn latest() -> Result<Option<Release>, String> {
     // The newest of all, pre-releases too, which /releases/latest leaves out.
     // For tests, FPX_UPDATE_REPO looks at another repository's releases, and FPX_UPDATE_VERSION acts as another version.
     let repository = std::env::var("FPX_UPDATE_REPO").unwrap_or_else(|_| REPOSITORY.into());
@@ -34,16 +38,15 @@ pub fn newer() -> Result<Option<Release>, String> {
     let body = net::get(&url, None, &Progress::default()).map_err(|e| e.to_string())?;
     let text = String::from_utf8_lossy(&body);
     let Some(tag) = string_after(&text, "\"tag_name\"") else { return Ok(None) };
-    if !is_newer(&tag, &std::env::var("FPX_UPDATE_VERSION").unwrap_or_else(|_| VERSION.into())) {
-        return Ok(None);
-    }
+    let newer = is_newer(&tag, &std::env::var("FPX_UPDATE_VERSION").unwrap_or_else(|_| VERSION.into()));
     let mut rest = &text[..];
     while let Some(at) = rest.find("\"browser_download_url\"") {
         rest = &rest[at..];
         if let Some(url) = string_after(rest, "\"browser_download_url\"")
             && url.rsplit('/').next() == Some(ZIP_NAME)
         {
-            return Ok(Some(Release { tag, url }));
+            let notes = string_after(&text, "\"body\"").map(|b| notes(&b)).unwrap_or_default();
+            return Ok(Some(Release { tag, notes, is_newer: newer, url }));
         }
         rest = &rest[1..];
     }
@@ -165,10 +168,79 @@ fn unpack(zip: &str) -> Result<Vec<String>, String> {
 }
 
 /// The JSON string that follows a name, as in "name": "value".
+/// The JSON string after a name, its escapes worked out.
 fn string_after(text: &str, name: &str) -> Option<String> {
     let rest = &text[text.find(name)? + name.len()..];
     let rest = rest.trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?;
-    Some(rest[..rest.find('"')?].to_string())
+    let (mut out, mut chars) = (String::new(), rest.chars());
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return Some(out),
+            '\\' => match chars.next()? {
+                'n' => out.push('\n'),
+                't' => out.push(' '),
+                'r' | 'b' | 'f' => {}
+                'u' => {
+                    let hex: String = chars.by_ref().take(4).collect();
+                    let mut code = u32::from_str_radix(&hex, 16).ok()?;
+                    // A pair of halves for letters past the first 65536, such as emoji.
+                    if (0xD800..0xDC00).contains(&code) && chars.as_str().starts_with("\\u") {
+                        let low: String = chars.by_ref().skip(2).take(4).collect();
+                        code = 0x10000 + ((code - 0xD800) << 10) + (u32::from_str_radix(&low, 16).ok()?.wrapping_sub(0xDC00) & 0x3FF);
+                    }
+                    out.extend(char::from_u32(code));
+                }
+                other => out.push(other),
+            },
+            c => out.push(c),
+        }
+    }
+    None
+}
+
+/// Release notes in Markdown as plain text: from "What's new" on if they have it, with no marks, links or emoji.
+fn notes(markdown: &str) -> String {
+    let from = markdown.find("## What's new").map_or(markdown, |at| &markdown[at..]);
+    let mut out: Vec<String> = Vec::new();
+    for line in from.lines() {
+        let line = line.trim_end();
+        if line.contains("Generated with") {
+            continue;
+        }
+        let (bullet, line) = match line.trim_start().strip_prefix("- ").or_else(|| line.trim_start().strip_prefix("* ")) {
+            Some(rest) => (true, rest),
+            None => (false, line.trim_start_matches('#').trim_start()),
+        };
+        // [text](address) as its text, and no ** or `.
+        let mut plain = String::new();
+        let mut rest = line;
+        while let Some(open) = rest.find('[') {
+            let Some(close) = rest[open..].find("](").map(|c| open + c) else { break };
+            let Some(end) = rest[close..].find(')').map(|e| close + e) else { break };
+            plain += &rest[..open];
+            plain += &rest[open + 1..close];
+            rest = &rest[end + 1..];
+        }
+        plain += rest;
+        let plain: String = plain.replace("**", "").replace('`', "").chars().filter(|c| (*c as u32) < 0x2000 || "–—‘’“”…•".contains(*c)).collect();
+        let plain = plain.trim();
+        if plain.is_empty() {
+            if out.last().is_some_and(|l| !l.is_empty()) {
+                out.push(String::new());
+            }
+        } else if bullet {
+            if out.last().is_some_and(|l| !l.is_empty()) {
+                out.push(String::new());
+            }
+            out.push(format!("● {plain}"));
+        } else {
+            out.push(plain.to_string());
+        }
+    }
+    while out.last().is_some_and(|l| l.is_empty()) {
+        out.pop();
+    }
+    out.join("\n")
 }
 
 /// Whether a tag such as v0.2.0 is a later version than `now`, by their numbers in order.

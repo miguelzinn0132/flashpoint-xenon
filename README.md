@@ -43,6 +43,14 @@ is yours and is kept:
 | `settings.txt` | Your options, controls, favorites, and when and for how long you played each game |
 | `cache/` | Cover pictures and screenshots; safe to delete |
 
+### Crash reports
+
+If flashpoint-xenon closes because of an error, it saves the end of its log as `crash.txt`, and at the next start it
+asks whether to send it. Nothing is sent unless you press A. The report holds the version, the game you were playing,
+the error, and the last 64 KB of the log: what the program was doing, such as which files it loaded and how much memory
+it used. It holds nothing about you. B deletes the file without sending it. A console that freezes
+leaves no report.
+
 ## Using it
 
 ### The launcher

@@ -7,12 +7,17 @@
 #include <xsdk/audio.h>
 #include <xsdk/kernel.h>
 #include <xsdk/log.h>
+#include <xsdk/net.h>
 #include <xsdk/thread.h>
 
 #include "host.h"
 #include "jit.h"
 #define ROUNDING_TEST
 #include "xenon/rounding.h"
+
+// XAM's sockets buffer 16 KB each way unless a title asks for more, 63 at most: downloads went at half the speed
+// (xsdk's docs/GUIDE.md, "Downloading"). The browser's pictures come over a few connections a thread.
+const XsdkNetworkLimits xsdk_network_limits = {.stream_sockets = 64, .datagram_sockets = 0, .receive_kb = 63, .send_kb = 63};
 
 enum { WASM_MB = GAME_MEMORY_MB };
 // With a test.txt beside the .xex, its words are the game's arguments, and the game draws off screen, saving some
@@ -84,6 +89,7 @@ void host_log(const char *format, ...) {
 	char line[512];
 	vsnprintf(line, sizeof line, format, a);
 	va_end(a);
+	crash_note(line);
 	if (!write_later(line)) xsdk_log_write("%s", line);
 }
 uint32_t platform_free_mb(uint32_t textures) {
@@ -105,6 +111,7 @@ void host_fail(const char *format, ...) {
 	write_now();
 	xsdk_log_write("FAILED: %s", line);
 	log_memory("then");
+	crash_write(line);
 	abort();
 }
 void platform_exit(int code) {

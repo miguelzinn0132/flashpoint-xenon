@@ -32,14 +32,17 @@ void host_log(const char *format, ...) {
 	char line[512];
 	vsnprintf(line, sizeof line, format, a);
 	va_end(a);
+	crash_note(line);
 	fprintf(stderr, "host %7.2f  %s\n", now() - started, line);
 }
 void host_fail(const char *format, ...) {
 	va_list a;
 	va_start(a, format);
-	fprintf(stderr, "host FAILED: ");
-	vfprintf(stderr, format, a);
-	fprintf(stderr, "\n");
+	char line[512];
+	vsnprintf(line, sizeof line, format, a);
+	va_end(a);
+	fprintf(stderr, "host FAILED: %s\n", line);
+	crash_write(line);
 	abort();
 }
 void platform_exit(int code) {

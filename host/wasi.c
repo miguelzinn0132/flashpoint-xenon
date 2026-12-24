@@ -37,6 +37,8 @@ void wasi_init(const char *folder, const char *const *args, const char *const *e
 	files[ROOT] = (File){.used = true, .directory = true, .fd = -1, .path = strdup("")};
 }
 
+const char *wasi_root(void) { return root ? root : "."; }
+
 static U32 failed(void) {
 	switch (errno) {
 	case EACCES: case EPERM: case EROFS: return E_ACCES;

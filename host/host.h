@@ -35,11 +35,16 @@ void host_log(const char *format, ...) __attribute__((format(printf, 1, 2)));
 // Text for the log that may stop within a line, as the game writes to its stderr.
 void host_log_text(const char *text, size_t bytes);
 _Noreturn void host_fail(const char *format, ...) __attribute__((format(printf, 1, 2)));
+// The log's last lines, kept for crash.txt (host/crash.c): each line logged, and the file written as the program fails.
+void crash_note(const char *line);
+void crash_write(const char *reason);
 
 // wasm.c: runs the game to its end.
 void wasm_run(uint32_t memory_mb);
 // wasi.c: `root` is the folder the game sees as /.
 void wasi_init(const char *root, const char *const *args, const char *const *env);
+// The folder the game's "/" is, or "." before wasi_init.
+const char *wasi_root(void);
 // gpu.c
 bool gpu_init(void);
 void gpu_finish(void);

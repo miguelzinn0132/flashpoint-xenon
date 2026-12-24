@@ -28,6 +28,7 @@ unsafe extern "C" {
     fn http_get(url: *const u8, url_len: u32, path: *const u8, path_len: u32, progress: *const u32, handle: *mut u32) -> i32;
     safe fn http_size(handle: u32) -> u32;
     fn http_take(handle: u32, to: *mut u8);
+    fn http_post(url: *const u8, url_len: u32, body: *const u8, body_len: u32) -> i32;
 }
 
 /// Has Ruffle blend pictures with the host's code.
@@ -284,6 +285,11 @@ pub fn get(url: &str, path: Option<&str>, progress: &[std::sync::atomic::AtomicU
         unsafe { http_take(handle, body.as_mut_ptr()) };
     }
     (status, body)
+}
+
+/// Sends `body` as plain text; blocks till it's answered. Gives the HTTP status, or the host's error below 0.
+pub fn post(url: &str, body: &[u8]) -> i32 {
+    unsafe { http_post(url.as_ptr(), url.len() as u32, body.as_ptr(), body.len() as u32) }
 }
 
 /// A video's frame of planar YUV 4:2:0 into RGBA, natively: on any thread, as it only touches what it's given.

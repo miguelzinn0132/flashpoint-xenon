@@ -50,6 +50,8 @@ enum Message {
     /// A newer release, if any, and whether the player asked.
     Release(Result<Option<update::Release>, String>, bool),
     Updated(Result<(), String>),
+    /// The crash report, sent or not.
+    CrashSent(Result<(), String>),
 }
 enum Slot<T> {
     Loading,
@@ -89,11 +91,15 @@ enum Overlay {
     /// Asking before the program is closed.
     Quit,
     Update(Update),
+    /// The last run failed: asking to send its report, or sending it.
+    Crash(crate::crash::Report, bool),
 }
 /// Looking for a newer version, and putting it in.
 enum Update {
     Checking,
     Available(update::Release),
+    /// This is the newest; its notes are shown.
+    Latest(update::Release),
     Downloading(Arc<Progress>, String),
     /// Put in; it's used from the next start.
     Done(String),
@@ -273,6 +279,11 @@ pub struct Browser {
     details: HashMap<String, Slot<Details>>,
     details_scroll: f32,
     details_height: f32,
+    /// How far down an update's notes are scrolled, and how tall they are.
+    notes_scroll: f32,
+    notes_height: f32,
+    /// How fast what's being downloaded comes.
+    meter: Meter,
     /// How much of the details shows at once.
     details_room: f32,
     pictures: HashMap<String, Picture>,
@@ -334,6 +345,9 @@ impl Browser {
             details: HashMap::new(),
             details_scroll: 0.0,
             details_height: 0.0,
+            notes_scroll: 0.0,
+            notes_height: 0.0,
+            meter: Meter::default(),
             details_room: 560.0,
             pictures: HashMap::new(),
             rested: Instant::now(),
@@ -344,6 +358,10 @@ impl Browser {
             newer: None,
         };
         b.new_search(settings);
+        // The last run failed: before anything else, whether to send what its log said.
+        if let Some(report) = crate::crash::pending() {
+            b.overlay = Overlay::Crash(report, false);
+        }
         // Whether there's a newer version, asked once at the start.
         b.check_update(false);
         b
@@ -355,7 +373,7 @@ impl Browser {
         }
         let sender = self.sender.clone();
         self.workers.run(move || {
-            let _ = sender.send(Message::Release(update::newer(), asked));
+            let _ = sender.send(Message::Release(update::latest(), asked));
         });
     }
     pub fn notice(&mut self, title: &str, text: &str) {
@@ -502,9 +520,21 @@ impl Browser {
                 Message::Release(result, asked) => {
                     let checking = matches!(self.overlay, Overlay::Update(Update::Checking));
                     match result {
+                        Ok(Some(release)) if !release.is_newer => {
+                            self.newer = None;
+                            if checking {
+                                self.notes_scroll = 0.0;
+                                self.overlay = if release.notes.is_empty() {
+                                    Overlay::Notice { title: "Updates".into(), text: format!("You have the latest version, {}.", update::VERSION) }
+                                } else {
+                                    Overlay::Update(Update::Latest(release))
+                                };
+                            }
+                        }
                         Ok(Some(release)) => {
                             self.newer = Some(release.clone());
                             if checking || (!asked && matches!(self.overlay, Overlay::None)) {
+                                self.notes_scroll = 0.0;
                                 self.overlay = Overlay::Update(Update::Available(release));
                             }
                         }
@@ -515,6 +545,10 @@ impl Browser {
                         Ok(None) | Err(_) => {}
                     }
                 }
+                Message::CrashSent(result) => match result {
+                    Ok(()) => self.notice("Report sent", "Thank you! It helps find what went wrong."),
+                    Err(e) => self.notice("The report wasn't sent", &e),
+                },
                 Message::Updated(result) => {
                     let Overlay::Update(Update::Downloading(_, tag)) = &self.overlay else { continue };
                     let tag = tag.clone();
@@ -588,6 +622,7 @@ impl Browser {
             _ => None,
         };
         let install = Arc::new(Install::default());
+        self.meter = Meter::default();
         self.overlay = Overlay::Installing(install.clone());
         self.installing = Some(entry.clone());
         let sender = self.sender.clone();
@@ -649,11 +684,31 @@ impl Browser {
                 }
                 return;
             }
+            Overlay::Crash(report, sending) => {
+                if *sending {
+                    return;
+                }
+                if pressed & A != 0 {
+                    let report = report.clone();
+                    self.overlay = Overlay::Crash(report.clone(), true);
+                    let sender = self.sender.clone();
+                    self.workers.run(move || {
+                        let _ = sender.send(Message::CrashSent(crate::crash::send(&report)));
+                    });
+                } else if pressed & B != 0 {
+                    crate::crash::discard();
+                    self.overlay = Overlay::None;
+                }
+                return;
+            }
             Overlay::Update(state) => {
+                // The right stick scrolls the notes.
+                self.notes_scroll = (self.notes_scroll + details_push).clamp(0.0, (self.notes_height - NOTES_ROOM).max(0.0));
                 match state {
                     Update::Checking if pressed & B != 0 => self.overlay = Overlay::None,
                     Update::Available(release) if pressed & A != 0 => {
                         let (release, progress) = (release.clone(), Arc::new(Progress::default()));
+                        self.meter = Meter::default();
                         self.overlay = Overlay::Update(Update::Downloading(progress.clone(), release.tag.clone()));
                         let sender = self.sender.clone();
                         self.workers.run(move || {
@@ -663,6 +718,7 @@ impl Browser {
                     Update::Downloading(progress, _) if pressed & B != 0 => progress.stop(),
                     Update::Done(_) if pressed & A != 0 => self.quit = true,
                     Update::Available(_) | Update::Done(_) if pressed & B != 0 => self.overlay = Overlay::None,
+                    Update::Latest(_) if pressed & (A | B) != 0 => self.overlay = Overlay::None,
                     _ => {}
                 }
                 return;
@@ -779,7 +835,10 @@ impl Browser {
                     self.new_search(settings);
                 } else if pressed & A != 0 && at == UPDATE_BOX {
                     match self.newer.clone() {
-                        Some(release) => self.overlay = Overlay::Update(Update::Available(release)),
+                        Some(release) => {
+                            self.notes_scroll = 0.0;
+                            self.overlay = Overlay::Update(Update::Available(release));
+                        }
                         None => self.check_update(true),
                     }
                 } else if pressed & A != 0 && at == OPTIONS_BOX {
@@ -997,7 +1056,11 @@ impl Browser {
         c.fill(p, x + 6.0, 27.0, 1.5, 4.5, color);
         c.fill(p, x + 20.5, 27.0, 1.5, 4.5, color);
         c.write(p, "Options", s.align(Align::Center), SIDE.0, 13.0, 100.0, SOFT);
-        c.write(p, "flashpoint-xenon", style(17).bold().align(Align::Right), SIDE.0, 13.0, SIDE.1, DIM);
+        // The name, and this build's version after it.
+        let version = style(17);
+        let reach = c.text.reach(update::VERSION, version);
+        c.write(p, update::VERSION, version.align(Align::Right), SIDE.0, 13.0, SIDE.1, DIM);
+        c.write(p, "flashpoint-xenon", style(17).bold().align(Align::Right), SIDE.0, 13.0, SIDE.1 - reach - 7.0, DIM);
     }
     fn draw_grid(&mut self, c: &mut Canvas, p: &mut Pass) {
         let (gx, gy, gw, gh) = GRID;
@@ -1251,10 +1314,29 @@ impl Browser {
                 dialog(c, p, &title, "Remove this game from the console? Its saves are kept.", "A  Remove      B  Keep");
             }
             Overlay::Quit => dialog(c, p, "Close Flashpoint?", "You go back to the dashboard.", "A  Close      B  Stay"),
+            Overlay::Crash(report, sending) => {
+                let place = report.game.as_deref().map_or("in the launcher".to_string(), |g| format!("while playing {}", g.rsplit_once(" (").map_or(g, |(t, _)| t)));
+                if *sending {
+                    dialog(c, p, "Sending the report...", "", "");
+                } else {
+                    let text = format!("It happened {place}. Send the end of its log to help fix it? It says what the program was doing; nothing about you.");
+                    dialog(c, p, "flashpoint-xenon closed because of an error", &text, "A  Send      B  Don't send");
+                }
+            }
             Overlay::Update(Update::Checking) => dialog(c, p, "Updates", "Looking for a newer version...", "B  Cancel"),
             Overlay::Update(Update::Available(release)) => {
                 let text = format!("Version {} is out; you have {}. Download and install it?", release.tag.trim_start_matches('v'), update::VERSION);
-                dialog(c, p, "An update is available", &text, "A  Update      B  Later");
+                if release.notes.is_empty() {
+                    dialog(c, p, "An update is available", &text, "A  Update      B  Later");
+                } else {
+                    let notes = release.notes.clone();
+                    self.draw_notes(c, p, "An update is available", &text, &notes, "A  Update      B  Later");
+                }
+            }
+            Overlay::Update(Update::Latest(release)) => {
+                let text = format!("You have the latest version, {}. What's new in it:", update::VERSION);
+                let notes = release.notes.clone();
+                self.draw_notes(c, p, "Updates", &text, &notes, "A  Close");
             }
             Overlay::Update(Update::Downloading(progress, tag)) => {
                 let (now, all) = progress.bytes();
@@ -1262,7 +1344,7 @@ impl Browser {
                 let line = match (now, all) {
                     (_, 0) => "Connecting...".to_string(),
                     (now, all) if now >= all => "Installing...".to_string(),
-                    _ => format!("Downloading {tag}...  {:.1} of {:.1} MB", mb(now), mb(all)),
+                    _ => format!("Downloading {tag}...  {:.1} of {:.1} MB{}", mb(now), mb(all), self.meter.reading(now)),
                 };
                 dialog(c, p, "Updating", &line, "B  Cancel");
                 c.fill(p, 400.0, 378.0, 480.0, 14.0, EDGE);
@@ -1283,7 +1365,7 @@ impl Browser {
                 let mb = |b: u32| b as f32 / 1e6;
                 let (line, part) = match unpacking {
                     Some(part) => ("Unpacking...".to_string(), part),
-                    None if all > 0 => (format!("Downloading...  {:.1} of {:.1} MB", mb(now), mb(all)), now as f32 / all as f32),
+                    None if all > 0 => (format!("Downloading...  {:.1} of {:.1} MB{}", mb(now), mb(all), self.meter.reading(now)), now as f32 / all as f32),
                     None => ("Connecting...".to_string(), 0.0),
                 };
                 dialog(c, p, &title, &line, "B  Cancel");
@@ -1292,6 +1374,47 @@ impl Browser {
             }
         }
     }
+}
+/// A download's speed, from how many bytes had come at each of the last few half seconds.
+#[derive(Default)]
+struct Meter {
+    /// When the bytes were looked at last, and how many there were.
+    last: Option<(Instant, u32)>,
+    /// Bytes a second, smoothed over a few readings; none till the first half second is over.
+    rate: Option<f32>,
+}
+impl Meter {
+    /// What to show after the sizes: "  ·  1,150 KB/s", or nothing before there's a rate.
+    fn reading(&mut self, bytes: u32) -> String {
+        let now = Instant::now();
+        match self.last {
+            // Fewer bytes than before: another download started.
+            Some((_, before)) if bytes < before => *self = Self { last: Some((now, bytes)), rate: None },
+            Some((at, before)) if now - at >= Duration::from_millis(500) => {
+                let rate = (bytes - before) as f32 / (now - at).as_secs_f32();
+                self.rate = Some(self.rate.map_or(rate, |r| r * 0.6 + rate * 0.4));
+                self.last = Some((now, bytes));
+            }
+            Some(_) => {}
+            None => self.last = Some((now, bytes)),
+        }
+        match self.rate {
+            Some(rate) => format!("  \u{b7}  {} KB/s", thousands((rate / 1000.0).round() as u32)),
+            None => String::new(),
+        }
+    }
+}
+/// 1150 as "1,150".
+fn thousands(n: u32) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, d) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(d);
+    }
+    out
 }
 fn tag_icon(c: &Canvas, p: &mut Pass, x: f32, y: f32, tag: &str) {
     // Flashpoint colours tags by category, which its pages don't give, so a tag's name picks one.
@@ -1304,6 +1427,38 @@ fn tag_icon(c: &Canvas, p: &mut Pass, x: f32, y: f32, tag: &str) {
 pub fn shade(c: &Canvas, p: &mut Pass) {
     c.fill(p, 0.0, 0.0, WIDTH, HEIGHT, [0.0, 0.0, 0.0, 0.62]);
 }
+/// The height an update's notes have in their dialog.
+const NOTES_ROOM: f32 = 250.0;
+
+impl Browser {
+    /// The update dialog with the release's notes in it, which the right stick scrolls.
+    fn draw_notes(&mut self, c: &mut Canvas, p: &mut Pass, title: &str, text: &str, notes: &str, hints: &str) {
+        let (x, y, w, h) = (360.0, 138.0, 560.0, 444.0);
+        shade(c, p);
+        c.fill(p, x, y, w, h, PANEL);
+        c.frame(p, x, y, w, h, 1.0, rgb(0x66666a));
+        c.write(p, title, style(22).bold().align(Align::Center), x + 20.0, y + 18.0, w - 40.0, WHITE);
+        c.write(p, text, style(17).align(Align::Center).lines(2), x + 30.0, y + 62.0, w - 60.0, SOFT);
+        let (top, room) = (y + 120.0, NOTES_ROOM);
+        let s = style(16).lines(400);
+        self.notes_height = c.text.measure(notes, s, w - 80.0).1;
+        self.notes_scroll = self.notes_scroll.clamp(0.0, (self.notes_height - room).max(0.0));
+        p.scissor(x + 30.0, top, w - 60.0, room);
+        c.write(p, notes, s, x + 36.0, top - self.notes_scroll, w - 80.0, SOFT);
+        p.no_scissor();
+        let scrolls = self.notes_height > room;
+        if scrolls {
+            // Where the part shown is in the whole.
+            let bar = (room * room / self.notes_height).max(24.0);
+            let at = top + (room - bar) * self.notes_scroll / (self.notes_height - room);
+            c.fill(p, x + w - 26.0, top, 4.0, room, EDGE);
+            c.fill(p, x + w - 26.0, at, 4.0, bar, TITLE);
+        }
+        let hints = if scrolls { format!("{hints}      Right stick  Scroll") } else { hints.to_string() };
+        c.write(p, &hints, style(15).align(Align::Center), x + 20.0, y + h - 36.0, w - 40.0, TITLE);
+    }
+}
+
 fn dialog(c: &mut Canvas, p: &mut Pass, title: &str, text: &str, hints: &str) {
     shade(c, p);
     c.fill(p, 360.0, 250.0, 560.0, 220.0, PANEL);

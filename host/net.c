@@ -1,16 +1,26 @@
 // HTTP and HTTPS for the game, over libcurl and Mbed TLS on both platforms. Each call blocks its thread; the game makes
 // them on threads of its own. Each thread keeps its connections, so a page of pictures shakes hands once a thread.
 #include <curl/curl.h>
+#include <mbedtls/ssl.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <strings.h>
+#include <sys/socket.h>
 #include <time.h>
 
 #include "host.h"
 
 #define AGENT "flashpoint-xenon/0.1"
 enum { MAX_BODIES = 32, MAX_BODY = 24 << 20, MAX_URL = 64 << 10 };
+// What a socket may hold before the game reads it: the console's own 16 KB held a download to some 1 MB a second from
+// the internet; 255 KB, the most it takes, gave 5 to 8 (xsdk's docs/GUIDE.md, "Downloading").
+enum { RECEIVE_BUFFER = 255 << 10 };
+// A file being downloaded gathers this much before it's written: what came as it arrived went onto the drive in
+// pieces of some 16 KB, at about 1 MB a second.
+enum { FILE_BUFFER = 1 << 20 };
+
 // What http_get returns below 0, as player/src/host.rs has them.
 enum { FAILED = -1, FAILED_CERTIFICATE = -2, FAILED_OFFLINE = -3, FAILED_CANCELLED = -4, FAILED_FILE = -5 };
 
@@ -21,6 +31,8 @@ typedef struct {
 	FILE *file;
 	bool file_failed;
 	uint32_t progress; // three words of the game's: bytes so far, bytes in all, and 1 to stop
+	char *file_buffer;
+	CURL *curl;
 } Body;
 static Body bodies[MAX_BODIES];
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
@@ -80,10 +92,12 @@ static bool fix_clock(const char *url) {
 	return true;
 }
 
+static void say_cipher(CURL *curl);
 static size_t take(char *p, size_t one, size_t n, void *to) {
 	Body *b = to;
 	size_t bytes = one * n;
 	if (b->file) {
+		if (b->curl) say_cipher(b->curl), b->curl = NULL;
 		if (fwrite(p, 1, bytes, b->file) == bytes) return bytes;
 		b->file_failed = true;
 		return 0;
@@ -99,6 +113,39 @@ static size_t take(char *p, size_t one, size_t n, void *to) {
 	memcpy(b->data + b->size, p, bytes);
 	b->size += bytes;
 	return bytes;
+}
+// What every request has: the address, HTTPS's certificates and how long to wait. Keeps the connections.
+static void start_request(CURL *curl, const char *url) {
+	curl_easy_reset(curl);
+	curl_easy_setopt(curl, CURLOPT_URL, url);
+	curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "http,https");
+	curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
+	if (built_in_certificates) {
+		struct curl_blob blob = {(void *)BUILT_IN_CERTIFICATES, (size_t)(BUILT_IN_CERTIFICATES_END - BUILT_IN_CERTIFICATES), CURL_BLOB_NOCOPY};
+		curl_easy_setopt(curl, CURLOPT_CAINFO_BLOB, &blob);
+	} else {
+		curl_easy_setopt(curl, CURLOPT_CAINFO, certificates_path);
+	}
+	curl_easy_setopt(curl, CURLOPT_USERAGENT, AGENT);
+	curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+	curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
+	curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+	curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 20L);
+}
+static int bigger_buffer(void *to, curl_socket_t socket, curlsocktype purpose) {
+	(void)to;
+	int bytes = RECEIVE_BUFFER;
+	if (purpose == CURLSOCKTYPE_IPCXN) setsockopt(socket, SOL_SOCKET, SO_RCVBUF, (const void *)&bytes, sizeof bytes);
+	return CURL_SOCKOPT_OK;
+}
+// The cipher the first HTTPS download got, in the log: what its speed depends on, the console's CPU deciphering
+// ChaCha20-Poly1305 at 5 to 8 MB a second and AES-256-GCM at about 1.9. Mbed TLS offers ChaCha20 first.
+static void say_cipher(CURL *curl) {
+	static bool said;
+	struct curl_tlssessioninfo *info = NULL;
+	if (said || curl_easy_getinfo(curl, CURLINFO_TLS_SSL_PTR, &info) || !info || info->backend != CURLSSLBACKEND_MBEDTLS || !info->internals) return;
+	said = true;
+	host_log("net: %s, %s", mbedtls_ssl_get_version(info->internals), mbedtls_ssl_get_ciphersuite(info->internals));
 }
 static int progress(void *to, curl_off_t total, curl_off_t now, curl_off_t a, curl_off_t c) {
 	(void)a, (void)c;
@@ -140,37 +187,30 @@ static U32 http_get(const char *url, U32 path_at, U32 path_bytes, U32 progress_a
 		b->used = false;
 		return (U32)FAILED_FILE;
 	}
+	if (b->file && (b->file_buffer = malloc(FILE_BUFFER))) setvbuf(b->file, b->file_buffer, _IOFBF, FILE_BUFFER);
+	if (b->file && strncmp(url, "https:", 6) == 0) b->curl = curl;
 
 	char why[CURL_ERROR_SIZE] = "";
-	curl_easy_reset(curl); // keeps the connections
-	curl_easy_setopt(curl, CURLOPT_URL, url);
-	curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "http,https");
-	curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
-	if (built_in_certificates) {
-		struct curl_blob blob = {(void *)BUILT_IN_CERTIFICATES, (size_t)(BUILT_IN_CERTIFICATES_END - BUILT_IN_CERTIFICATES), CURL_BLOB_NOCOPY};
-		curl_easy_setopt(curl, CURLOPT_CAINFO_BLOB, &blob);
-	} else {
-		curl_easy_setopt(curl, CURLOPT_CAINFO, certificates_path);
-	}
-	curl_easy_setopt(curl, CURLOPT_USERAGENT, AGENT);
-	curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-	curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
-	curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
-	curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 20L);
+	start_request(curl, url);
 	curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 100L);
 	curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 30L);
 	curl_easy_setopt(curl, CURLOPT_BUFFERSIZE, 65536L);
+	curl_easy_setopt(curl, CURLOPT_SOCKOPTFUNCTION, bigger_buffer);
 	curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, why);
 	curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, take);
 	curl_easy_setopt(curl, CURLOPT_WRITEDATA, b);
 	curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
 	curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, progress);
 	curl_easy_setopt(curl, CURLOPT_XFERINFODATA, b);
+	struct timespec began, ended;
+	clock_gettime(CLOCK_MONOTONIC, &began);
 	CURLcode r = curl_easy_perform(curl);
 	if (r == CURLE_PEER_FAILED_VERIFICATION && fix_clock(url)) r = curl_easy_perform(curl);
 	long status = 0;
 	curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
 	if (b->file && fclose(b->file)) b->file_failed = true;
+	free(b->file_buffer);
+	b->file_buffer = NULL;
 	bool to_file = b->file != NULL;
 	b->file = NULL;
 	if (r || b->file_failed) {
@@ -186,9 +226,47 @@ static U32 http_get(const char *url, U32 path_at, U32 path_bytes, U32 progress_a
 		default: return (U32)FAILED;
 		}
 	}
+	curl_off_t got = 0;
+	clock_gettime(CLOCK_MONOTONIC, &ended);
+	curl_easy_getinfo(curl, CURLINFO_SIZE_DOWNLOAD_T, &got);
+	const double seconds = (double)(ended.tv_sec - began.tv_sec) + (ended.tv_nsec - began.tv_nsec) / 1e9;
+	if (to_file && got > 1 << 20 && seconds > 0)
+		host_log("net: %.1f MB in %.1f s, %.1f MB a second", got / 1e6, seconds, got / 1e6 / seconds);
 	if (to_file) b->used = false;
 	else wr32(handle_at, (uint32_t)(b - bodies) + 1);
 	return (U32)status;
+}
+// Sends `body` as plain text to a URL, as a crash report goes. Returns the HTTP status, or an error below 0 as
+// http_get's; what the server answers is left out.
+U32 import_http_post(wasmModuleInstance *i, U32 url_at, U32 url_bytes, U32 body_at, U32 body_bytes) {
+	(void)i;
+	static __thread CURL *curl;
+	if (!curl && !(curl = curl_easy_init())) return (U32)FAILED;
+	char *url = url_bytes < MAX_URL ? malloc(url_bytes + 1) : NULL;
+	if (!url) return (U32)FAILED;
+	memcpy(url, at(url_at), url_bytes);
+	url[url_bytes] = 0;
+	struct curl_slist *headers = curl_slist_append(NULL, "Content-Type: text/plain; charset=utf-8");
+	start_request(curl, url);
+	curl_easy_setopt(curl, CURLOPT_TIMEOUT, 60L);
+	curl_easy_setopt(curl, CURLOPT_POST, 1L);
+	curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+	curl_easy_setopt(curl, CURLOPT_POSTFIELDS, (const char *)at(body_at));
+	curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, (long)body_bytes);
+	curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, drop);
+	CURLcode r = curl_easy_perform(curl);
+	if (r == CURLE_PEER_FAILED_VERIFICATION && fix_clock(url)) r = curl_easy_perform(curl);
+	long status = 0;
+	curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+	curl_slist_free_all(headers);
+	if (r) host_log("http: %s: %s", url, curl_easy_strerror(r));
+	free(url);
+	switch (r) {
+	case CURLE_OK: return (U32)status;
+	case CURLE_PEER_FAILED_VERIFICATION: case CURLE_SSL_CACERT_BADFILE: return (U32)FAILED_CERTIFICATE;
+	case CURLE_COULDNT_RESOLVE_HOST: case CURLE_COULDNT_CONNECT: return (U32)FAILED_OFFLINE;
+	default: return (U32)FAILED;
+	}
 }
 U32 import_http_size(wasmModuleInstance *i, U32 handle) { (void)i; return (U32)bodies[handle - 1].size; }
 // Copies a body out and lets it go.

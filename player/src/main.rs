@@ -2,6 +2,7 @@
 
 mod alloc;
 mod catalog;
+mod crash;
 mod game;
 mod gfx;
 mod host;
@@ -68,6 +69,8 @@ fn play(id: &str, title: &str, canvas: &mut Canvas, workers: &net::Workers, spea
             canvas.loading(&mut pass, title, "Starting...      Select opens the menu");
             show(canvas, Vec::new(), pass, [0.0, 0.0, 0.0, 1.0]);
         }
+        // For a crash report: which game the log's lines after this are from.
+        eprintln!("playing: {title} ({id})");
         let mut session = Session::start(id, workers, speaker, settings)?;
         // Played now; the time is counted while the menu is closed, and kept a minute at a time and at the end.
         settings.add_playtime(id, 0);
