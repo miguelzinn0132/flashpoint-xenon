@@ -17,6 +17,7 @@ version" terms allow. The project's own source stays available under GPL version
 | Rust crates (about 200, listed in the release's `licenses/rust-crates.txt`) | Ruffle's and the launcher's libraries | Mostly MIT and/or Apache-2.0; some BSD, ISC, Zlib, Unicode-3.0, MPL-2.0 (Symphonia, MP3 decoding) and Apache-2.0 only (ab_glyph, ab_glyph_rasterizer, owned_ttf_parser, codespan-reporting) | Their own terms |
 | [NihAV](https://nihav.org) (VP6 parts) | Flash video decoding | MIT (relicensed for Ruffle) | MIT |
 | [w2c2](https://github.com/turbolent/w2c2) runtime | Runs the WebAssembly turned into C | MIT | MIT |
+| [miniz](https://github.com/richgel999/miniz) 3.0.2 (`host/miniz`) | Unpacking games' zips | MIT | MIT |
 | [curl](https://curl.se) ([curl-xenon](https://github.com/xenosworks/curl-xenon)) | Downloads | curl licence (MIT-style) | curl licence |
 | [Mbed TLS](https://github.com/Mbed-TLS/mbedtls) ([mbedtls-xenon](https://github.com/xenosworks/mbedtls-xenon)) | HTTPS | Apache-2.0 or GPL-2.0-or-later | GPL-2.0-or-later |
 | xsdk (`libxsdk.a`) | The console's system library and title packaging | MIT; includes code from libxenon and Xenia under the 3-clause BSD licence | Their own terms |

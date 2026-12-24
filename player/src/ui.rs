@@ -65,6 +65,8 @@ struct Picture {
 enum Focus {
     Grid,
     Bar(usize),
+    /// The chosen game's Play or Download & Play button, atop its details.
+    Play,
     /// One of the chosen game's tags.
     Tag(usize),
     /// The chosen game's screenshot, below its details.
@@ -793,8 +795,10 @@ impl Browser {
                 let tags = self.links();
                 if tags.is_empty() || pressed & (LEFT | B | RS) != 0 {
                     self.focus = Focus::Grid;
+                } else if pressed & UP != 0 && at == 0 {
+                    self.focus = Focus::Play;
                 } else if pressed & UP != 0 {
-                    self.focus = Focus::Tag(at.saturating_sub(1));
+                    self.focus = Focus::Tag(at - 1);
                 } else if pressed & DOWN != 0 && at + 1 >= tags.len() && self.has_shot() {
                     self.focus = Focus::Shot;
                 } else if pressed & DOWN != 0 {
@@ -809,24 +813,33 @@ impl Browser {
                     self.focus = Focus::Grid;
                 } else if pressed & UP != 0 && tags > 0 {
                     self.focus = Focus::Tag(tags - 1);
+                } else if pressed & UP != 0 {
+                    self.focus = Focus::Play;
                 } else if pressed & A != 0 {
                     self.overlay = Overlay::Shot;
+                }
+            }
+            Focus::Play => {
+                if pressed & (LEFT | B | RS) != 0 {
+                    self.focus = Focus::Grid;
+                } else if pressed & DOWN != 0 && !self.links().is_empty() {
+                    self.focus = Focus::Tag(0);
+                    self.details_scroll = 0.0;
+                } else if pressed & DOWN != 0 && self.has_shot() {
+                    self.focus = Focus::Shot;
+                } else if pressed & A != 0 {
+                    if let Some(entry) = self.entry(self.selected) {
+                        self.begin(entry);
+                    }
                 }
             }
             Focus::Grid => {
                 let (count, at) = (self.count(), self.selected);
                 let at_edge = at % COLUMNS == COLUMNS - 1 || at + 1 >= count;
-                if pressed & RS != 0 || pressed & RIGHT != 0 && at_edge {
-                    let to = if !self.links().is_empty() {
-                        Some(Focus::Tag(0))
-                    } else {
-                        self.has_shot().then_some(Focus::Shot)
-                    };
-                    if let Some(to) = to {
-                        self.focus = to;
-                        self.details_scroll = 0.0;
-                        return;
-                    }
+                if (pressed & RS != 0 || pressed & RIGHT != 0 && at_edge) && self.entry(at).is_some() {
+                    self.focus = Focus::Play;
+                    self.details_scroll = 0.0;
+                    return;
                 }
                 if pressed & B != 0 {
                     if self.before.is_empty() {
@@ -929,6 +942,8 @@ impl Browser {
             Focus::Bar(0) if !self.text.is_empty() || self.filter.is_some() => "A  Change      Y  Clear      B  Back to the games",
             Focus::Bar(UPDATE_BOX) => "A  Check for updates      B  Back to the games",
             Focus::Bar(_) => "A  Change      B  Back to the games",
+            Focus::Play if self.entry(self.selected).is_some_and(|e| library::installed(&e.id)) => "A  Play      Down  Tags      B  Back to the games",
+            Focus::Play => "A  Download and play      Down  Tags      B  Back to the games",
             Focus::Tag(_) => "A  Games with this      Up / Down  Others      B  Back to the games",
             Focus::Shot => "A  Look at the screenshot      Up  Tags      B  Back to the games",
         };
@@ -1069,6 +1084,9 @@ impl Browser {
         y += 22.0;
         let (label, color) = if installed { ("Play", rgb(0x1fb141)) } else { ("Download & Play", FOCUS) };
         c.button(p, label, x + 2.0, y, w - 4.0, 40.0, color);
+        if self.focus == Focus::Play {
+            c.frame(p, x - 1.0, y - 3.0, w + 2.0, 46.0, 3.0, WHITE);
+        }
         y += 46.0;
         // When it was last played and for how long, as the launcher on the PC shows them.
         let (played, playtime) = settings.played(&entry.id);
@@ -1193,12 +1211,12 @@ impl Browser {
     fn draw_overlay(&mut self, c: &mut Canvas, p: &mut Pass, settings: &Settings) {
         if let Overlay::Shot = self.overlay {
             let Some(entry) = self.entry(self.selected) else { return };
-            c.fill(p, 0.0, 0.0, WIDTH, HEIGHT, [0.0, 0.0, 0.0, 0.45]);
+            c.fill(p, 0.0, 0.0, WIDTH, HEIGHT, [0.0, 0.0, 0.0, 0.85]);
             // A larger copy when it comes, the small one till then.
             let large = self.picture(format!("{}-S", entry.id), || catalog::screenshot(&entry.id), 1280, true).is_some();
             let name = format!("{}-{}", entry.id, if large { "S" } else { "s" });
             if let Some(t) = self.picture(name, String::new, 0, false) {
-                c.fit(p, t, 40.0, 30.0, WIDTH - 80.0, HEIGHT - 60.0);
+                c.fit(p, t, 240.0, 100.0, WIDTH - 480.0, HEIGHT - 200.0);
             }
             c.write(p, "B  Back", style(15).align(Align::Center), 0.0, 692.0, WIDTH, WHITE);
             return;

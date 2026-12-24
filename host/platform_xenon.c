@@ -316,3 +316,25 @@ int main(void) {
 	pthread_join(game, NULL);
 	return 0;
 }
+
+// A game's memory stays the game's after it, as the allocator only grows it: the launcher gives back what it frees
+// (player/src/alloc.rs), so the next game's textures have it.
+void platform_release(uint8_t *at, uint8_t *end) {
+	if (!memory_base) return;
+	void *base = at;
+	uint32_t size = (uint32_t)(end - at);
+	NTSTATUS status = NtFreeVirtualMemory(&base, &size, MEM_DECOMMIT, 0);
+	if (!NT_SUCCESS(status)) host_log("game's memory: %u MB not given back: %08X", (unsigned)((end - at) >> 20), (unsigned)status);
+}
+bool platform_retake(uint8_t *at, uint8_t *end) {
+	if (!memory_base) return true;
+	uint32_t size = (uint32_t)(end - at);
+	if (platform_free_mb(0) < LEFT_MB + (size >> 20)) {
+		host_log("game's memory: no room to take back %u MB", (unsigned)(size >> 20));
+		return false;
+	}
+	void *base = at;
+	NTSTATUS status = NtAllocateVirtualMemory(&base, &size, MEM_COMMIT | MEM_LARGE_PAGES, PAGE_READWRITE, 0);
+	if (!NT_SUCCESS(status)) host_log("game's memory: %u MB not taken back: %08X", (unsigned)(size >> 20), (unsigned)status);
+	return NT_SUCCESS(status);
+}

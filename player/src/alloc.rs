@@ -7,7 +7,99 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::{Cell, UnsafeCell};
 use std::ptr;
-use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering::*};
+
+#[link(wasm_import_module = "fx")]
+unsafe extern "C" {
+    fn release(at: *mut u8, bytes: usize) -> usize;
+    fn retake(at: *mut u8, bytes: usize) -> u32;
+}
+
+/// Parcels: free memory a game left, held as blocks so nothing writes in them, their pages given back to the console.
+/// The game's memory only grows, so without this a game after a large one has but what that one left for textures
+/// (Zombotron after Bloons TD 5, 80 MB of the console's 512). Where a block can't be had, they come back, one by one.
+struct Parcel {
+    at: AtomicUsize,
+    bytes: AtomicUsize,
+    released: AtomicUsize,
+}
+const PARCELS: usize = 512;
+static PARCEL: [Parcel; PARCELS] =
+    [const { Parcel { at: AtomicUsize::new(0), bytes: AtomicUsize::new(0), released: AtomicUsize::new(0) } }; PARCELS];
+static PARCELS_HELD: AtomicUsize = AtomicUsize::new(0);
+static PARKING: AtomicBool = AtomicBool::new(false);
+static PARKED: AtomicUsize = AtomicUsize::new(0);
+
+fn lock() {
+    while PARKING.compare_exchange_weak(false, true, Acquire, Relaxed).is_err() {
+        std::hint::spin_loop();
+    }
+}
+fn unlock() {
+    PARKING.store(false, Release);
+}
+fn parcel_layout(bytes: usize) -> Layout {
+    // SAFETY: as in whole_page.
+    unsafe { Layout::from_size_align_unchecked(bytes, 16) }
+}
+/// The memory given back.
+pub fn parked() -> usize {
+    PARKED.load(Relaxed)
+}
+/// Holds free memory as parcels and gives their pages back, but none that the game's memory would grow for.
+pub fn park() {
+    lock();
+    let mut held = PARCELS_HELD.load(Relaxed);
+    for bytes in [16 << 20, 4 << 20, 1 << 20, 256 << 10] {
+        while held < PARCELS {
+            let before = std::arch::wasm32::memory_size::<0>();
+            let p = unsafe { System.alloc(parcel_layout(bytes)) };
+            if p.is_null() {
+                break;
+            }
+            if std::arch::wasm32::memory_size::<0>() != before {
+                unsafe { System.dealloc(p, parcel_layout(bytes)) };
+                break;
+            }
+            let released = unsafe { release(p, bytes) };
+            let c = &PARCEL[held];
+            c.at.store(p as usize, Relaxed);
+            c.bytes.store(bytes, Relaxed);
+            c.released.store(released, Relaxed);
+            PARKED.fetch_add(released, Relaxed);
+            held += 1;
+        }
+    }
+    PARCELS_HELD.store(held, Relaxed);
+    unlock();
+}
+/// One parcel back to the allocator: false if there's none, or no room for its pages.
+fn unpark() -> bool {
+    lock();
+    let held = PARCELS_HELD.load(Relaxed);
+    let mut done = false;
+    if held > 0 {
+        let c = &PARCEL[held - 1];
+        let (p, bytes) = (c.at.load(Relaxed) as *mut u8, c.bytes.load(Relaxed));
+        if unsafe { retake(p, bytes) } != 0 {
+            PARKED.fetch_sub(c.released.load(Relaxed), Relaxed);
+            PARCELS_HELD.store(held - 1, Relaxed);
+            unsafe { System.dealloc(p, parcel_layout(bytes)) };
+            done = true;
+        }
+    }
+    unlock();
+    done
+}
+/// What `get` gives, with parcels back for it till it gives something or there are none.
+#[inline]
+fn with_parcels(mut get: impl FnMut() -> *mut u8) -> *mut u8 {
+    let mut p = get();
+    while p.is_null() && PARCELS_HELD.load(Relaxed) > 0 && unpark() {
+        p = get();
+    }
+    p
+}
 
 const STEP: usize = 16;
 const CLASSES: usize = 32;
@@ -216,14 +308,14 @@ fn whole_page() -> Layout {
 unsafe impl GlobalAlloc for Blocks {
     #[inline]
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        let Some(n) = class(l) else { return unsafe { System.alloc(l) } };
+        let Some(n) = class(l) else { return with_parcels(|| unsafe { System.alloc(l) }) };
         if KEEPS.get() {
             let p = unsafe { (*HEAP.0.get()).alloc(n) };
             if !p.is_null() {
                 return p;
             }
         }
-        unsafe { System.alloc(whole(n)) }
+        with_parcels(|| unsafe { System.alloc(whole(n)) })
     }
     #[inline]
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
@@ -243,7 +335,7 @@ unsafe impl GlobalAlloc for Blocks {
     }
     unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
         if class(l).is_none() {
-            return unsafe { System.alloc_zeroed(l) };
+            return with_parcels(|| unsafe { System.alloc_zeroed(l) });
         }
         let p = unsafe { self.alloc(l) };
         if !p.is_null() {
@@ -255,7 +347,7 @@ unsafe impl GlobalAlloc for Blocks {
         // SAFETY: the caller promises a valid size for the alignment.
         let to = unsafe { Layout::from_size_align_unchecked(size, l.align()) };
         match (class(l), class(to)) {
-            (None, None) => unsafe { System.realloc(p, l, size) },
+            (None, None) => with_parcels(|| unsafe { System.realloc(p, l, size) }),
             (Some(a), Some(b)) if a == b => p,
             _ => {
                 let new = unsafe { self.alloc(to) };

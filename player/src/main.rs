@@ -56,6 +56,7 @@ fn show(canvas: &mut Canvas, mut words: Vec<u32>, pass: Pass, clear: [f32; 4]) {
     pass.finish(0, Some(clear), &mut words);
     host::run(&words);
     host::show();
+    stamp::after_frame();
     canvas.text.end_frame();
 }
 
@@ -170,9 +171,15 @@ fn main() {
 
     // For tests: --play <id> starts a game, downloading it first if need be.
     let args: Vec<String> = std::env::args().collect();
-    let mut wanted = args.iter().position(|a| a == "--play").and_then(|i| args.get(i + 1)).map(|id| {
-        catalog::Entry { id: id.clone(), title: "Test".into(), developer: String::new(), extreme: false }
-    });
+    // --play <id> again for one after it, in the same run.
+    let mut queue: Vec<catalog::Entry> = args
+        .windows(2)
+        .filter(|w| w[0] == "--play")
+        .map(|w| catalog::Entry { id: w[1].clone(), title: "Test".into(), developer: String::new(), extreme: false })
+        .rev()
+        .collect();
+    let mut wanted = queue.pop();
+
     while host::is_running() {
         let pad = host::read_pads();
         let pressed = presses.next(&pad);
@@ -189,6 +196,10 @@ fn main() {
             if let Err(e) = play(&entry.id, &entry.title, &mut canvas, &workers, &speaker, &mut settings) {
                 browser.notice(&entry.title, &e);
             }
+            // What the game had and freed goes back to the console, for the next one's textures.
+            alloc::park();
+            eprintln!("after the game: {} MB of its memory given back", alloc::parked() >> 20);
+            wanted = queue.pop();
             // The launcher's own, after the game's quality.
             host::screen_samples(4);
             presses.held = u32::MAX;

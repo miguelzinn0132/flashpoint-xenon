@@ -9,12 +9,15 @@ use crate::gfx::Affine;
 use crate::host::Texture;
 use ruffle_render::bitmap::{BitmapHandle, BitmapHandleImpl, PixelRegion};
 use std::any::Any;
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, Ref, RefCell};
+use std::sync::{Arc, Weak};
 
 /// What all the copies may take together, in pixels, and the largest picture that gets one: Super House of Dead
 /// Ninjas copies its 3100x1001 level onto its screen each frame, then draws on that with the CPU.
 const MOST: usize = 8 << 20;
 const LARGEST: u32 = 4 << 20;
+/// The most pixels a picture has that keeps its pixels as a copy when they're all written.
+const WRITTEN_COPY: u32 = 256 * 256;
 /// How often a picture may get a new copy after the GPU drew into it.
 const TRIES: u8 = 3;
 /// After so many parts of a picture were read back from the GPU, it may get one more: a copy costs less than going on.
@@ -22,6 +25,128 @@ const READS: u8 = 16;
 /// The most pixels the CPU turns or smooths a picture over; past that it's quicker to leave it to the GPU.
 const TURNED: u32 = 128 * 128;
 thread_local!(static KEPT: Cell<usize> = const { Cell::new(0) });
+
+/// When the console has less than this many MB free, pictures not drawn for `IDLE` frames give their GPU memory back,
+/// their pixels packed in the game's: Zombotron draws each frame of each animation into one, some 3,500, and shows few.
+const ROOM_MB: u32 = 100;
+const IDLE: u32 = 600;
+/// The most pixels read back from the GPU a frame to pack, which the console's CPU reads at some 40 MB a second.
+const PACK_PIXELS: usize = 48 * 1024;
+/// Larger ones aren't packed: the host may keep them at less than their size.
+const PACK_LARGEST: u32 = 1 << 20;
+thread_local! {
+    static FRAME: Cell<u32> = const { Cell::new(0) };
+    static ALL: RefCell<Vec<Weak<Picture>>> = const { RefCell::new(Vec::new()) };
+    static NEXT: Cell<usize> = const { Cell::new(0) };
+    /// How many are packed, and the words they take.
+    static PACKED: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+}
+
+/// Pictures packed away, and the MB they take in the game's memory.
+pub fn packed() -> (usize, usize) {
+    let (n, words) = PACKED.get();
+    (n, words >> 18)
+}
+
+/// Once a frame was drawn, and the GPU has the numbers of the textures it used: packs some of the pictures no frame
+/// drew for a while, if the console is short of memory.
+pub fn after_frame() {
+    let frame = FRAME.get().wrapping_add(1);
+    FRAME.set(frame);
+    if crate::host::memory_free_mb() >= ROOM_MB {
+        return;
+    }
+    ALL.with_borrow_mut(|all| {
+        let (mut pixels, mut looked) = (0, 0);
+        let mut at = NEXT.get();
+        while pixels < PACK_PIXELS && looked < all.len() {
+            if at >= all.len() {
+                at = 0;
+            }
+            looked += 1;
+            let Some(p) = all[at].upgrade() else {
+                all.swap_remove(at);
+                continue;
+            };
+            at += 1;
+            if frame.wrapping_sub(p.used.get()) >= IDLE {
+                pixels += p.pack();
+            }
+        }
+        NEXT.set(at);
+    });
+}
+
+impl Picture {
+    /// Packs its pixels away and lets the GPU's memory go. The pixels it had to read back.
+    fn pack(&self) -> usize {
+        let (w, h) = self.size;
+        let id = self.texture.borrow().id;
+        if id == 0 || self.packed.borrow().is_some() || self.copy.borrow().is_some() || w * h > PACK_LARGEST {
+            return 0;
+        }
+        let (words, read) = match self.uniform.get() {
+            Some(color) => (vec![(w * h) << 1 | 1, color], 0),
+            None => {
+                let px: Vec<u32> = bytemuck::pod_collect_to_vec(&self.texture.borrow().read(0, 0, w, h));
+                (pack(&px), (w * h) as usize)
+            }
+        };
+        PACKED.set((PACKED.get().0 + 1, PACKED.get().1 + words.len()));
+        *self.packed.borrow_mut() = Some(words);
+        *self.texture.borrow_mut() = Texture::none(w, h);
+        read
+    }
+}
+
+/// Runs of one pixel as the count shifted left with 1, and the pixel; others as the count shifted left, and them.
+fn pack(px: &[u32]) -> Vec<u32> {
+    let mut out = Vec::with_capacity(px.len() / 4);
+    let mut i = 0;
+    while i < px.len() {
+        let mut j = i + 1;
+        while j < px.len() && px[j] == px[i] {
+            j += 1;
+        }
+        if j - i >= 3 {
+            out.extend([((j - i) as u32) << 1 | 1, px[i]]);
+            i = j;
+            continue;
+        }
+        let mut k = i;
+        while k < px.len() && !(k + 2 < px.len() && px[k] == px[k + 1] && px[k] == px[k + 2]) {
+            k += 1;
+        }
+        out.push(((k - i) as u32) << 1);
+        out.extend_from_slice(&px[i..k]);
+        i = k;
+    }
+    out.shrink_to_fit();
+    out
+}
+fn unpack(words: &[u32], size: usize) -> Vec<u32> {
+    let mut px = Vec::with_capacity(size);
+    let mut i = 0;
+    while i < words.len() {
+        let n = (words[i] >> 1) as usize;
+        if words[i] & 1 != 0 {
+            px.resize(px.len() + n, words[i + 1]);
+            i += 2;
+        } else {
+            px.extend_from_slice(&words[i + 1..i + 1 + n]);
+            i += 1 + n;
+        }
+    }
+    px.resize(size, 0);
+    px
+}
+impl Drop for Picture {
+    fn drop(&mut self) {
+        if let Some(words) = &*self.packed.borrow() {
+            PACKED.set((PACKED.get().0 - 1, PACKED.get().1 - words.len()));
+        }
+    }
+}
 
 /// Premultiplied pixels, red in the lowest byte, and the rectangle the GPU hasn't got yet.
 struct Copy {
@@ -34,7 +159,13 @@ impl Drop for Copy {
     }
 }
 pub struct Picture {
-    texture: Texture,
+    /// With no memory while the pixels are `packed`.
+    texture: RefCell<Texture>,
+    size: (u32, u32),
+    /// The pixels, run-length coded, while the GPU's memory went to others: see `after_frame`.
+    packed: RefCell<Option<Vec<u32>>>,
+    /// The frame it was last drawn or drawn into in.
+    used: Cell<u32>,
     copy: RefCell<Option<Copy>>,
     tries: Cell<u8>,
     reads: Cell<u8>,
@@ -43,7 +174,7 @@ pub struct Picture {
 }
 impl std::fmt::Debug for Picture {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{:?}", self.texture)
+        write!(f, "{:?}", self.texture.borrow())
     }
 }
 impl BitmapHandleImpl for Picture {}
@@ -53,7 +184,49 @@ pub fn picture(handle: &BitmapHandle) -> Option<&Picture> {
 
 impl Picture {
     pub fn new(texture: Texture) -> Self {
-        Self { texture, copy: RefCell::new(None), tries: Cell::new(0), reads: Cell::new(0), uniform: Cell::new(None) }
+        let size = (texture.w, texture.h);
+        Self {
+            texture: RefCell::new(texture),
+            size,
+            packed: RefCell::new(None),
+            used: Cell::new(FRAME.get()),
+            copy: RefCell::new(None),
+            tries: Cell::new(0),
+            reads: Cell::new(0),
+            uniform: Cell::new(None),
+        }
+    }
+    /// One the GPU had no room for: its pixels, or one colour for all, wait packed till there is.
+    pub fn waiting(w: u32, h: u32, px: &[u32]) -> Self {
+        let p = Self::new(Texture::none(w, h));
+        let words = if px.len() == 1 { vec![(w * h) << 1 | 1, px[0]] } else { pack(px) };
+        if px.len() == 1 {
+            p.uniform.set(Some(px[0]));
+        }
+        PACKED.set((PACKED.get().0 + 1, PACKED.get().1 + words.len()));
+        *p.packed.borrow_mut() = Some(words);
+        p
+    }
+    /// Its handle for Ruffle, with it among those that `after_frame` may pack away.
+    pub fn handle(self) -> BitmapHandle {
+        let p = Arc::new(self);
+        ALL.with_borrow_mut(|all| all.push(Arc::downgrade(&p)));
+        BitmapHandle(p)
+    }
+    /// The texture, given its memory and pixels back if they were packed away.
+    fn live(&self) -> Ref<'_, Texture> {
+        if self.packed.borrow().is_some() {
+            let (w, h) = self.size;
+            let t = Texture::new(w, h);
+            // Without room it stays packed, and draws of it are skipped till there is.
+            if t.id != 0 {
+                let words = self.packed.take().unwrap();
+                PACKED.set((PACKED.get().0 - 1, PACKED.get().1 - words.len()));
+                t.write(0, 0, w, h, bytemuck::cast_slice(&unpack(&words, (w * h) as usize)), w * 4);
+                *self.texture.borrow_mut() = t;
+            }
+        }
+        self.texture.borrow()
     }
     /// One whose pixels are all `color`, premultiplied, red in the lowest byte.
     pub fn uniform(texture: Texture, color: u32) -> Self {
@@ -62,31 +235,50 @@ impl Picture {
         p
     }
     pub fn size(&self) -> (u32, u32) {
-        (self.texture.w, self.texture.h)
+        self.size
     }
     /// The texture, with all that's been drawn, for the GPU to read.
-    pub fn texture(&self) -> &Texture {
+    pub fn texture(&self) -> Ref<'_, Texture> {
+        self.used.set(FRAME.get());
+        let texture = self.live();
         if let Some(c) = &mut *self.copy.borrow_mut()
             && let Some(r) = c.dirty.take()
         {
-            self.texture.write_part(r.x_min, r.y_min, r.width(), r.height(), bytemuck::cast_slice(&c.px));
+            texture.write_part(r.x_min, r.y_min, r.width(), r.height(), bytemuck::cast_slice(&c.px));
         }
-        &self.texture
+        texture
     }
     /// The same for the GPU to draw into, which the copy wouldn't have.
-    pub fn target(&self) -> &Texture {
-        self.texture();
+    pub fn target(&self) -> Ref<'_, Texture> {
+        let texture = self.texture();
         self.copy.take();
         self.uniform.set(None);
-        &self.texture
+        texture
     }
     /// `rgba` is the whole picture, of which `region` changed.
     pub fn write(&self, region: PixelRegion, rgba: &[u8]) {
-        let (w, start) = (self.texture.w as usize, (region.y_min * self.texture.w + region.x_min) as usize);
+        let (w, start) = (self.size.0 as usize, (region.y_min * self.size.0 + region.x_min) as usize);
         if region.width() == 0 || region.height() == 0 {
             return;
         }
         self.uniform.set(None);
+        // All of a small one new, with no copy: the pixels are the copy, and the CPU can go on drawing and reading
+        // there (Bloons TD 5 clears a 175x130 picture, draws a tower's foot into it and tests it against its map, each
+        // frame a tower is held: on the GPU each was read back).
+        let size = self.size.0 as usize * self.size.1 as usize;
+        if self.copy.borrow().is_none()
+            && region == PixelRegion::for_whole_size(self.size.0, self.size.1)
+            && size <= WRITTEN_COPY as usize
+            && KEPT.get() + size <= MOST
+            && self.live().id != 0
+        {
+            self.used.set(FRAME.get());
+            KEPT.set(KEPT.get() + size);
+            let mut c = Copy { px: bytemuck::pod_collect_to_vec(&rgba[..size * 4]), dirty: None };
+            c.mark(region);
+            *self.copy.borrow_mut() = Some(c);
+            return;
+        }
         match &mut *self.copy.borrow_mut() {
             Some(c) => {
                 // Whole rows go as one, for the host's copy to fetch ahead all the way.
@@ -98,20 +290,27 @@ impl Picture {
                 }
                 c.mark(region);
             }
-            None => self.texture.write_part(region.x_min, region.y_min, region.width(), region.height(), rgba),
+            None => {
+                self.used.set(FRAME.get());
+                self.live().write_part(region.x_min, region.y_min, region.width(), region.height(), rgba)
+            }
         }
     }
     /// Gives a rectangle's pixels, starting at its first, with the bytes from one row to the next.
     pub fn read(&self, r: PixelRegion, with: impl FnOnce(&[u8], u32)) {
+        if let Some(words) = &*self.packed.borrow() {
+            let px = unpack(words, (self.size.0 * self.size.1) as usize);
+            return with(bytemuck::cast_slice(&px[(r.y_min * self.size.0 + r.x_min) as usize..]), self.size.0 * 4);
+        }
         match &*self.copy.borrow() {
-            Some(c) => with(bytemuck::cast_slice(&c.px[(r.y_min * self.texture.w + r.x_min) as usize..]), self.texture.w * 4),
+            Some(c) => with(bytemuck::cast_slice(&c.px[(r.y_min * self.size.0 + r.x_min) as usize..]), self.size.0 * 4),
             None => {
                 self.reads.set(self.reads.get() + 1);
                 if self.reads.get() >= READS {
                     self.reads.set(0);
                     self.tries.set(self.tries.get().saturating_sub(1));
                 }
-                with(&self.texture.read(r.x_min, r.y_min, r.width(), r.height()), r.width() * 4)
+                with(&self.texture.borrow().read(r.x_min, r.y_min, r.width(), r.height()), r.width() * 4)
             }
         }
     }
@@ -122,14 +321,14 @@ impl Picture {
         }
         let (w, h) = self.size();
         let size = w as usize * h as usize;
-        if self.texture.id == 0 || w * h > LARGEST || KEPT.get() + size > MOST || (self.tries.get() >= TRIES && self.uniform.get().is_none()) {
+        if self.live().id == 0 || w * h > LARGEST || KEPT.get() + size > MOST || (self.tries.get() >= TRIES && self.uniform.get().is_none()) {
             return false;
         }
         let px: Vec<u32> = match self.uniform.get() {
             Some(color) => vec![color; size],
             None => {
                 self.tries.set(self.tries.get() + 1);
-                bytemuck::pod_collect_to_vec(&self.texture.read(0, 0, w, h))
+                bytemuck::pod_collect_to_vec(&self.texture.borrow().read(0, 0, w, h))
             }
         };
         KEPT.set(KEPT.get() + size);
@@ -338,6 +537,8 @@ pub fn draw(target: &Picture, stamps: &[Stamp], clip: Option<PixelRegion>) -> bo
     }
     let mut to = target.copy.borrow_mut();
     let Some(to) = &mut *to else { return false };
+    // Drawn into, it's no longer all one colour: packing it would keep only that colour.
+    target.uniform.set(None);
     for (s, way) in stamps.iter().zip(spans) {
         let ((x, columns), (y, rows)) = match way {
             Way::Upright(x, y) => (x, y),
@@ -357,7 +558,7 @@ pub fn draw(target: &Picture, stamps: &[Stamp], clip: Option<PixelRegion>) -> bo
         }
         let from = s.picture.copy.borrow();
         let Some(from) = &*from else { continue };
-        let (stride, tint) = (s.picture.texture.w as usize, Tint::of(s));
+        let (stride, tint) = (s.picture.size.0 as usize, Tint::of(s));
         // The last pixel tinted, as many in a row are the same.
         let mut last = (0, 0);
         for (n, row) in rows.iter().enumerate() {
@@ -411,14 +612,20 @@ pub struct Solid {
     pub points: Vec<(f32, f32)>,
     pub colors: Vec<[u8; 4]>,
     pub indices: Vec<u32>,
-    counted: bool,
+    /// Which of the two it's counted in: 1 all, 2 small ones'.
+    counted: u8,
 }
-/// What all shapes' triangles kept for the CPU may take, in bytes.
+/// What all shapes' triangles kept for the CPU may take, in bytes; and small shapes' once that's taken, as a game's
+/// shapes as it starts take it all (Bloons TD 5's), and those drawn into pictures to test them are small: a tower's foot,
+/// tested against the map each frame one is held, was drawn on the GPU and read back.
 const SOLIDS_MOST: usize = 4 << 20;
+const SMALL_SOLIDS_MOST: usize = 2 << 20;
+const SMALL_SOLID: usize = 3 * 128;
 thread_local!(static SOLIDS_KEPT: Cell<usize> = const { Cell::new(0) });
+thread_local!(static SMALL_SOLIDS_KEPT: Cell<usize> = const { Cell::new(0) });
 impl Solid {
     pub fn new() -> Self {
-        Self { points: Vec::new(), colors: Vec::new(), indices: Vec::new(), counted: false }
+        Self { points: Vec::new(), colors: Vec::new(), indices: Vec::new(), counted: 0 }
     }
     fn bytes(&self) -> usize {
         self.points.len() * 8 + self.colors.len() * 4 + self.indices.len() * 4
@@ -426,17 +633,27 @@ impl Solid {
     /// It, if there's room to keep it.
     pub fn kept(mut self) -> Option<Self> {
         let bytes = self.bytes();
-        (!self.indices.is_empty() && SOLIDS_KEPT.get() + bytes <= SOLIDS_MOST).then(|| {
+        if self.indices.is_empty() {
+            return None;
+        }
+        if SOLIDS_KEPT.get() + bytes <= SOLIDS_MOST {
             SOLIDS_KEPT.set(SOLIDS_KEPT.get() + bytes);
-            self.counted = true;
-            self
-        })
+            self.counted = 1;
+        } else if self.indices.len() <= SMALL_SOLID && SMALL_SOLIDS_KEPT.get() + bytes <= SMALL_SOLIDS_MOST {
+            SMALL_SOLIDS_KEPT.set(SMALL_SOLIDS_KEPT.get() + bytes);
+            self.counted = 2;
+        } else {
+            return None;
+        }
+        Some(self)
     }
 }
 impl Drop for Solid {
     fn drop(&mut self) {
-        if self.counted {
-            SOLIDS_KEPT.set(SOLIDS_KEPT.get().saturating_sub(self.bytes()));
+        match self.counted {
+            1 => SOLIDS_KEPT.set(SOLIDS_KEPT.get().saturating_sub(self.bytes())),
+            2 => SMALL_SOLIDS_KEPT.set(SMALL_SOLIDS_KEPT.get().saturating_sub(self.bytes())),
+            _ => {}
         }
     }
 }
@@ -462,6 +679,7 @@ pub fn fill(target: &Picture, items: &[Painted]) -> bool {
     }
     let mut copy = target.copy.borrow_mut();
     let Some(to) = &mut *copy else { return false };
+    target.uniform.set(None);
     let mut area: Option<PixelRegion> = None;
     let snap = |v: f32| f64::from((v * 256.0).round()) / 256.0;
     let orient = |a: (f64, f64), b: (f64, f64), p: (f64, f64)| (b.0 - a.0) * (p.1 - a.1) - (b.1 - a.1) * (p.0 - a.0);

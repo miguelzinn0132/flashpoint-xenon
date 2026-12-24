@@ -179,7 +179,7 @@ impl XenonRenderer {
         let what = format!("{:?}", commands.commands);
         let again = Texture::with_pixels(w, h, before);
         let mut words = Vec::new();
-        let pass = self.record(commands, w as f32, h as f32, &mut words);
+        let pass = self.record(commands, w as f32, h as f32, &mut words, true);
         pass.finish(again.id, None, &mut words);
         host::run(&words);
         let want = again.read(0, 0, w, h);
@@ -194,7 +194,8 @@ impl XenonRenderer {
         eprintln!("stamp {w}x{h}{}: {} bytes wrong, by up to {}{}", if turned { ", turned" } else { "" }, wrong.0, wrong.1, if wrong.0 > 0 { what } else { String::new() });
     }
     /// Runs commands into a pass of w by h. Passes they need first go to `before`.
-    fn record(&mut self, commands: CommandList, w: f32, h: f32, before: &mut Vec<u32>) -> Pass {
+    /// `into_picture`: for BitmapData.draw, whose picture is the layer that erase and alpha act in, as on a layer's.
+    fn record(&mut self, commands: CommandList, w: f32, h: f32, before: &mut Vec<u32>, into_picture: bool) -> Pass {
         // Textures of groups are free again once the pass they were for is recorded, so each pass begins with them all.
         let tools = self.tools.clone();
         let mut groups = 0;
@@ -207,7 +208,7 @@ impl XenonRenderer {
             mask: Mask::None,
             masks: 0,
             blend: Blend::Normal,
-            in_group: false,
+            in_group: into_picture,
         };
         commands.execute(&mut r);
         r.pass
@@ -600,6 +601,10 @@ impl RenderBackend for XenonRenderer {
     }
     fn render_offscreen(&mut self, handle: BitmapHandle, commands: CommandList, _quality: StageQuality, bounds: PixelRegion) -> Option<Box<dyn SyncHandle>> {
         let target = picture(&handle)?;
+        // Nothing to draw: only a way to read the pixels back later, for Ruffle to drop the CPU's copy.
+        if commands.commands.is_empty() {
+            return Some(Box::new(Read { handle, region: bounds }));
+        }
         if let Some((stamps, clip)) = stamps(&commands.commands) {
             let before = self.check_stamps.then(|| target.texture().read(0, 0, target.size().0, target.size().1));
             if stamp::draw(target, &stamps, clip) {
@@ -624,7 +629,8 @@ impl RenderBackend for XenonRenderer {
         drop(painted);
         let (id, w, h) = Some(target.target()).map(|t| (t.id, t.w as f32, t.h as f32))?;
         let mut words = Vec::new();
-        let pass = self.record(commands, w, h, &mut words);
+        // Bloons TD 5 makes the map of where towers may go by erasing its land from a filled picture.
+        let pass = self.record(commands, w, h, &mut words, true);
         pass.finish(id, None, &mut words);
         host::run(&words);
         Some(Box::new(Read { handle, region: bounds }))
@@ -633,16 +639,19 @@ impl RenderBackend for XenonRenderer {
         let mut before = Vec::new();
         for entry in cache_entries {
             let Some((id, w, h)) = picture(&entry.handle).map(Picture::target).map(|t| (t.id, t.w as f32, t.h as f32)) else { continue };
-            let pass = self.record(entry.commands, w, h, &mut before);
+            let pass = self.record(entry.commands, w, h, &mut before, false);
             let c = float_color(entry.clear);
             pass.finish(id, Some([c[0] * c[3], c[1] * c[3], c[2] * c[3], c[3]]), &mut before);
         }
-        let pass = self.record(commands, self.size.width as f32, self.size.height as f32, &mut before);
+        let pass = self.record(commands, self.size.width as f32, self.size.height as f32, &mut before, false);
         let c = float_color(clear);
         *self.frame.borrow_mut() = Frame { before, draws: pass.words, clear: [c[0], c[1], c[2], 1.0] };
     }
     fn create_empty_texture(&mut self, width: NonZeroU32, height: NonZeroU32) -> Result<BitmapHandle, Error> {
-        Ok(BitmapHandle(Arc::new(Picture::uniform(Texture::new(width.get(), height.get()), 0))))
+        let (w, h) = (width.get(), height.get());
+        let texture = Texture::new(w, h);
+        // Without room on the GPU it waits packed, for when there is.
+        Ok(if texture.id == 0 { Picture::waiting(w, h, &[0]) } else { Picture::uniform(texture, 0) }.handle())
     }
     fn register_bitmap(&mut self, bitmap: Bitmap<'_>) -> Result<BitmapHandle, Error> {
         let bitmap = bitmap.to_rgba();
@@ -650,10 +659,15 @@ impl RenderBackend for XenonRenderer {
         // A new BitmapData is all one colour, which its copy on the CPU can start from.
         let mut pixels = bitmap.data().chunks_exact(4);
         let first = pixels.next().map(|p| u32::from_le_bytes([p[0], p[1], p[2], p[3]]));
-        Ok(BitmapHandle(Arc::new(match first {
-            Some(c) if pixels.all(|p| u32::from_le_bytes([p[0], p[1], p[2], p[3]]) == c) => Picture::uniform(texture, c),
-            _ => Picture::new(texture),
-        })))
+        let uniform = first.filter(|&c| pixels.all(|p| u32::from_le_bytes([p[0], p[1], p[2], p[3]]) == c));
+        Ok(match uniform {
+            _ if texture.id == 0 && bitmap.width() * bitmap.height() > 0 => {
+                Picture::waiting(bitmap.width(), bitmap.height(), bytemuck::cast_slice(bitmap.data()))
+            }
+            Some(c) => Picture::uniform(texture, c),
+            None => Picture::new(texture),
+        }
+        .handle())
     }
     fn update_texture(&mut self, handle: &BitmapHandle, bitmap: Bitmap<'_>, region: PixelRegion) -> Result<(), Error> {
         if let Some(p) = picture(handle) {

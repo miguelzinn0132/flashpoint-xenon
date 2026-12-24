@@ -263,8 +263,19 @@ static void free_texture(Texture *t) {
 	}
 	vkDestroyImageView(device, t->view, NULL);
 	vkDestroyImage(device, t->image, NULL);
-	if (t->block < MAX_BLOCKS) heap_give(&blocks[t->block].heap, t->offset, t->bytes);
-	else vkFreeMemory(device, t->memory, NULL);
+	if (t->block < MAX_BLOCKS) {
+		Heap *h = &blocks[t->block].heap;
+		heap_give(h, t->offset, t->bytes);
+		// An empty block goes back to the console, for the game's memory or larger pictures: the trash it was in is done.
+		if (h->count == 1 && h->holes[0].at == 0 && h->holes[0].size == BLOCK_BYTES) {
+			vkFreeMemory(device, blocks[t->block].memory, NULL);
+			free(h->holes);
+			blocks[t->block].memory = VK_NULL_HANDLE;
+			*h = (Heap){0};
+		}
+	} else {
+		vkFreeMemory(device, t->memory, NULL);
+	}
 }
 static void empty_trash(bool all) {
 	uint32_t kept = 0;
@@ -382,17 +393,21 @@ U32 import_texture_create(wasmModuleInstance *i, U32 w, U32 h) {
 	VkMemoryRequirements need;
 	vkGetImageMemoryRequirements(device, t.image, &need);
 	if (need.size <= BLOCK_BYTES / 4) {
-		for (uint32_t b = 0; b < MAX_BLOCKS && t.block == MAX_BLOCKS; b++) {
-			if (!blocks[b].memory) {
-				VkMemoryRequirements whole = {BLOCK_BYTES, need.alignment, need.memoryTypeBits};
-				if (!(blocks[b].memory = allocate(whole, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, false))) break;
-				if (!block_types) block_types = need.memoryTypeBits;
-				heap_make(&blocks[b].heap, BLOCK_BYTES);
+		// The blocks there are first, then a new one: a block given back stays so while the others have room.
+		for (int fresh = 0; fresh < 2 && t.block == MAX_BLOCKS; fresh++)
+			for (uint32_t b = 0; b < MAX_BLOCKS && t.block == MAX_BLOCKS; b++) {
+				if (!blocks[b].memory) {
+					if (!fresh) continue;
+					VkMemoryRequirements whole = {BLOCK_BYTES, need.alignment, need.memoryTypeBits};
+					if (!(blocks[b].memory = allocate(whole, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, false))) break;
+					if (!block_types) block_types = need.memoryTypeBits;
+					heap_make(&blocks[b].heap, BLOCK_BYTES);
+				}
+				if (need.memoryTypeBits != block_types) break;
+				uint32_t offset = heap_take(&blocks[b].heap, (uint32_t)need.size, (uint32_t)need.alignment);
+				if (offset != UINT32_MAX) t.block = b, t.offset = offset, t.bytes = (uint32_t)need.size;
+				else if (fresh && blocks[b].heap.count == 1 && blocks[b].heap.holes[0].size == BLOCK_BYTES) break; // too large even empty
 			}
-			if (need.memoryTypeBits != block_types) break;
-			uint32_t offset = heap_take(&blocks[b].heap, (uint32_t)need.size, (uint32_t)need.alignment);
-			if (offset != UINT32_MAX) t.block = b, t.offset = offset, t.bytes = (uint32_t)need.size;
-		}
 		if (t.block < MAX_BLOCKS) CHECK(vkBindImageMemory(device, t.image, blocks[t.block].memory, t.offset));
 	}
 	if (t.block == MAX_BLOCKS && !(t.memory = back_image(t.image))) {
@@ -429,8 +444,11 @@ static void write_rgba(Texture *t, U32 x, U32 y, U32 w, U32 h, const uint8_t *da
 	const bool small = t->w != t->whole_w || t->h != t->whole_h;
 	const uint32_t from_x = x, from_y = y, from_w = w, from_h = h;
 	if (small) stored(from_x, from_x + from_w, t->w, t->whole_w, &x, &w), stored(from_y, from_y + from_h, t->h, t->whole_h, &y, &h);
-	// The rows as a linear texture has them and the start on a page, which the console's GPU can copy by itself.
+	// The rows as a linear texture has them and the start on a page, which the console's GPU can copy by itself: but
+	// it draws only a whole texture in the right place (vulkan4xenon's drawn uploads; a part came out in stripes,
+	// Zombotron's ammunition), so a part starts off a page, which has the CPU copy it.
 	uint32_t row = (((w + 31) & ~31u) * 4 + 255) & ~255u;
+	const uint32_t off_page = x || y || w != t->w || h != t->h ? 256 : 0;
 	const double started = now_ms();
 	begin();
 	if (!t->filled && (w < t->w || h < t->h)) {
@@ -443,7 +461,7 @@ static void write_rgba(Texture *t, U32 x, U32 y, U32 w, U32 h, const uint8_t *da
 	}
 	for (uint32_t done = 0; done < h;) {
 		begin();
-		uint32_t start = (SLOT->staging_used + 4095) & ~4095u;
+		uint32_t start = ((SLOT->staging_used + 4095) & ~4095u) + off_page;
 		uint32_t room = start < STAGING_BYTES ? (STAGING_BYTES - start) / row : 0, rows = h - done < room ? h - done : room;
 		if (!rows) {
 			submit(true);
@@ -472,8 +490,7 @@ static void write_rgba(Texture *t, U32 x, U32 y, U32 w, U32 h, const uint8_t *da
 			memcpy(staging_map + offset + r * row, from, w * 4);
 		}
 		barrier(t->image, t->filled ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-		// vulkan4xenon has the GPU copy what is on its grid of 8; the CPU does the rest, at some 40 MB/s.
-		if ((x | (y + done)) & 7 || ((x + w) & 7 && x + w != t->w) || ((y + done + rows) & 7 && y + done + rows != t->h)) slow_pixels += w * rows;
+		if (off_page) slow_pixels += w * rows;
 		VkBufferImageCopy copy = {offset, row / 4, rows, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {(int32_t)x, (int32_t)(y + done), 0}, {w, rows, 1}};
 		vkCmdCopyBufferToImage(SLOT->commands, staging_buffer, t->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
 		barrier(t->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
@@ -495,27 +512,30 @@ U32 import_texture_read(wasmModuleInstance *i, U32 id, U32 x, U32 y, U32 w, U32 
 	const bool small = t->w != t->whole_w || t->h != t->whole_h;
 	const uint32_t to_x = x, to_y = y, to_w = w, to_h = h;
 	if (small) stored(to_x, to_x + to_w, t->w, t->whole_w, &x, &w), stored(to_y, to_y + to_h, t->h, t->whole_h, &y, &h);
-	if (readback_bytes < w * h * 4) {
+	// Rows as a linear texture has them, as texture writes give them: the console's GPU copies only those by itself,
+	// and other widths came back shifted a little more each row (Zombotron's packed pictures, in stripes).
+	const uint32_t row = (((w + 31) & ~31u) * 4 + 255) & ~255u;
+	if (readback_bytes < row * h) {
 		if (readback_bytes) {
 			CHECK(vkDeviceWaitIdle(device));
 			vkDestroyBuffer(device, readback_buffer, NULL);
 			vkFreeMemory(device, readback_memory, NULL);
 		}
-		readback_bytes = w * h * 4 < 1 << 20 ? 1 << 20 : w * h * 4;
+		readback_bytes = row * h < 1 << 20 ? 1 << 20 : row * h;
 		readback_buffer = make_buffer(readback_bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &readback_map, &readback_memory, true);
 	}
 	const double start = now_ms();
 	begin();
 	barrier(t->image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-	VkBufferImageCopy copy = {0, w, h, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {(int32_t)x, (int32_t)y, 0}, {w, h, 1}};
+	VkBufferImageCopy copy = {0, row / 4, h, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {(int32_t)x, (int32_t)y, 0}, {w, h, 1}};
 	vkCmdCopyImageToBuffer(SLOT->commands, t->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback_buffer, 1, &copy);
 	barrier(t->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 	submit(true);
-	if (!small) memcpy(at(to), readback_map, w * h * 4);
+	for (uint32_t r = 0; !small && r < h; r++) memcpy((uint8_t *)at(to) + r * w * 4, readback_map + r * row, w * 4);
 	for (uint32_t r = 0; small && r < to_h; r++)
 		for (uint32_t k = 0; k < to_w; k++) {
-			const uint32_t from = ((to_y + r) * t->h / t->whole_h - y) * w + (to_x + k) * t->w / t->whole_w - x;
-			memcpy((uint8_t *)at(to) + 4 * (r * to_w + k), readback_map + 4 * from, 4);
+			const uint32_t from = ((to_y + r) * t->h / t->whole_h - y) * row + ((to_x + k) * t->w / t->whole_w - x) * 4;
+			memcpy((uint8_t *)at(to) + 4 * (r * to_w + k), readback_map + from, 4);
 		}
 	reading += now_ms() - start, reads++, read_pixels += w * h;
 	return 1;

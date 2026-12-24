@@ -35,7 +35,7 @@ target_compile_definitions(game PRIVATE WASM_THREADS_PTHREADS)
 target_include_directories(game PRIVATE "${GAME}" "${W2C2}")
 
 set(HOST "${PORT}/host")
-add_executable(flashpoint-xenon "${HOST}/data.S" "${HOST}/wasm.c" "${HOST}/wasi.c" "${HOST}/gpu.c" "${HOST}/net.c" "${HOST}/imports.c" "${HOST}/blend.c"
+add_executable(flashpoint-xenon "${HOST}/data.S" "${HOST}/wasm.c" "${HOST}/wasi.c" "${HOST}/gpu.c" "${HOST}/net.c" "${HOST}/imports.c" "${HOST}/unzip.c" "${HOST}/blend.c"
 	"${HOST}/platform_xenon.c" "${HOST}/jit.c" "${HOST}/jit_ppc.c" "${HOST}/jit_check.c" "${PORT}/build/shaders-xenon/shaders.c" "${PORT}/build/shaders-xenon/xenos.c")
 set_source_files_properties("${HOST}/data.S" PROPERTIES OBJECT_DEPENDS "${GAME}/data_name.h;${PORT}/assets/cacert.pem"
 	COMPILE_DEFINITIONS "CERTIFICATES_FILE=\"${PORT}/assets/cacert.pem\"")

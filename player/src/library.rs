@@ -3,10 +3,9 @@
 
 use crate::catalog::{self, Details, Entry};
 use crate::net::{self, Failure, Progress};
-use flate2::read::DeflateDecoder;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
-use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::sync::{Arc, Mutex};
 
 const GAMES: &str = "/games";
@@ -108,6 +107,12 @@ pub fn install(entry: &Entry, details: &Details, state: &Install) -> Result<(), 
     done
 }
 
+#[link(wasm_import_module = "fx")]
+unsafe extern "C" {
+    /// Unpacks the file whose local header is at `start` in a zip to `out`: 0, or 1 not read, 2 not written, 3 broken.
+    fn unzip_file(zip: *const u8, zip_len: u32, start: u32, packed: u32, method: u32, out: *const u8, out_len: u32) -> u32;
+}
+
 /// Unpacks a zip's files into numbered ones, and gives their names below content/ with the files' names.
 fn unpack(zip: &str, folder: &str, state: &Install) -> Result<Vec<(String, String)>, String> {
     let broken = |what: &str| format!("The game's zip is broken: {what}.");
@@ -130,7 +135,6 @@ fn unpack(zip: &str, folder: &str, state: &Install) -> Result<Vec<(String, Strin
     f.read_exact(&mut directory).map_err(read)?;
 
     let (mut names, mut p) = (Vec::new(), 0);
-    let mut buffer = vec![0; 64 << 10];
     while p + 46 <= directory.len() && directory[p..].starts_with(b"PK\x01\x02") {
         if state.download.stopped() {
             return Err(Failure::Cancelled.to_string());
@@ -145,28 +149,17 @@ fn unpack(zip: &str, folder: &str, state: &Install) -> Result<Vec<(String, Strin
         if name.contains(['\n', '\t']) {
             continue;
         }
-        let mut header = [0; 30];
-        f.seek(SeekFrom::Start(start.into())).map_err(read)?;
-        f.read_exact(&mut header).map_err(read)?;
-        let skip = u16_at(&header, 26) + u16_at(&header, 28);
-        f.seek(SeekFrom::Current(skip as i64)).map_err(read)?;
+        if method != 0 && method != 8 {
+            return Err(broken(&format!("compression {method} isn't known")));
+        }
         let file = format!("{:05}.bin", names.len());
-        let mut out = File::create(format!("{folder}/{file}")).map_err(read)?;
-        let mut packed = BufReader::with_capacity(64 << 10, &f).take(packed.into());
-        let mut inflated;
-        let from: &mut dyn Read = match method {
-            0 => &mut packed,
-            8 => {
-                inflated = DeflateDecoder::new(packed);
-                &mut inflated
-            }
-            _ => return Err(broken(&format!("compression {method} isn't known"))),
-        };
-        loop {
-            match from.read(&mut buffer).map_err(read)? {
-                0 => break,
-                n => out.write_all(&buffer[..n]).map_err(read)?,
-            }
+        // The host inflates it, at the CPU's own speed (host/unzip.c).
+        let out = format!("{folder}/{file}");
+        match unsafe { unzip_file(zip.as_ptr(), zip.len() as u32, start, packed, method as u32, out.as_ptr(), out.len() as u32) } {
+            0 => {}
+            1 => return Err("The game couldn't be unpacked: its zip couldn't be read.".into()),
+            2 => return Err("The game couldn't be unpacked: a file couldn't be written.".into()),
+            _ => return Err(broken("a file in it is damaged")),
         }
         names.push((name.to_string(), file));
     }

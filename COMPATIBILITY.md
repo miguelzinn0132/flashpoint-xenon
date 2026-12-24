@@ -10,7 +10,7 @@ so a game not listed here may work fine or not at all; reports of games not on t
 | 🟠 **Issues** | Starts, but big problems get in the way: very slow, broken parts, crashes later on. |
 | 🔴 **Broken** | Crashes, doesn't start, or can't be played. |
 
-**26 games tested:** 🟢 Perfect 15, 🟡 Playable 7, 🟠 Issues 3, 🔴 Broken 1
+**28 games tested:** 🟢 Perfect 17, 🟡 Playable 9, 🟠 Issues 2, 🔴 Broken 0
 
 | Game | Rating | Notes | AS3 engine | Tested on |
 |---|---|---|---|---|
@@ -24,11 +24,14 @@ so a game not listed here may work fine or not at all; reports of games not on t
 | Effing Worms | 🟢 Perfect |  |  | v0.1.1 2026-12-23 |
 | Escaping the Prison | 🟢 Perfect |  |  | v0.1.1 2026-12-23 |
 | Fireboy & Watergirl in The Forest Temple | 🟢 Perfect |  |  | v0.1.0 2026-12-22 |
+| Incredibots | 🟢 Perfect |  |  | v0.1.1 2026-12-23 |
 | Interactive Buddy | 🟢 Perfect | only minor slow downs if theres too much objects on the screen or too much physics being calculated |  | v0.1.0 2026-12-22 |
+| Line Rider Beta 1 | 🟢 Perfect |  |  | v0.1.1 2026-12-23 |
 | My Friend Pedro | 🟢 Perfect |  |  | v0.1.1 2026-12-23 |
 | Portal: The Flash Version | 🟢 Perfect |  |  | v0.1.0 2026-12-23 |
 | Skull Kid | 🟢 Perfect |  |  | v0.1.1 2026-12-23 |
 | The World's Hardest Game | 🟢 Perfect |  |  | v0.1.0 2026-12-22 |
+| Bloons TD 5 | 🟡 Playable | Memory issues fixed | Recompiler | v0.2.0 2026-12-23 |
 | Crush the Castle | 🟡 Playable | When entering a levels the game runs about 7-8 fps, after a couple of seconds the performance go to 60fps but when too much physics is being calculated the performance can go down | Recompiler | v0.1.1 2026-12-23 |
 | Happy Wheels | 🟡 Playable | Runs at good speed but have some slow downs | Recompiler | v0.1.0 2026-12-22 |
 | House of Dead Ninjas | 🟡 Playable | Runs at full speed most of the time only slowing down when the level style switch |  | v0.1.0 2026-12-22 |
@@ -36,7 +39,6 @@ so a game not listed here may work fine or not at all; reports of games not on t
 | Super Mario 63 | 🟡 Playable | Some levels run at full speed 30 fps but some heavier scenes can slow down the console |  | v0.1.0 2026-12-22 |
 | Super Smash Flash | 🟡 Playable | In the matches runs about 25 fps and the game ask for 30 |  | v0.1.0 2026-12-22 |
 | The Fancy Pants Adventures: World 1 | 🟡 Playable | Only some slow downs |  | v0.1.0 2026-12-22 |
+| Zombotron | 🟡 Playable | Maybe lag in some levels, but overall very playable |  | v0.2.0 2026-12-23 |
 | Earn to Die 2012 | 🟠 Issues | The game's fps come to a crawl when the car hit a zombie | Recompiler | v0.1.0 2026-12-23 |
 | Super House of Dead Ninjas | 🟠 Issues | The game performance is not good, reaching about 20fps instead of 60 that the game asks for. |  | v0.1.0 2026-12-22 |
-| Zombotron | 🟠 Issues | Most of the levels runs great but it can crash when starting a new level |  | v0.1.0 2026-12-22 |
-| Bloons TD 5 | 🔴 Broken | The xbox doesn't have enough memory to play the game |  | v0.1.0 2026-12-22 |

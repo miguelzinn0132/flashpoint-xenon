@@ -18,6 +18,7 @@ python3 tools/licenses.py "$out/licenses/rust-crates.txt"
 cp assets/fallback-LICENSE.txt "$out/licenses/droid-sans-fallback.txt"
 cp assets/OFL.txt "$out/licenses/carlito-ofl.txt"
 cp third_party/ruffle/LICENSE.md "$out/licenses/ruffle.md"
+cp host/miniz/LICENSE "$out/licenses/miniz.txt"
 cp third_party/curl-xenon/COPYING "$out/licenses/curl.txt"
 cp third_party/mbedtls-xenon/LICENSE "$out/licenses/mbedtls.txt"
 long=$(cd "$out" && find . -printf '%f\n' | awk 'length > 42' | wc -l)

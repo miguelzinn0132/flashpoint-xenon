@@ -152,3 +152,31 @@ impl Square {
         Draw { shader, texture: texture.id, sampler: SMOOTH, ..self.fill(shape, color) }
     }
 }
+
+thread_local!(static SQUARE: Square = Square::new());
+/// Puts all of `part` in `target` at `x`, `y`, as it is: what's there is erased first, as drawing over leaves what's
+/// under where `part` isn't opaque.
+pub fn replace(target: &Texture, part: &Texture, x: u32, y: u32) {
+    let shape = Affine::rect(x as f32, y as f32, part.w as f32, part.h as f32);
+    let mut words = Vec::new();
+    SQUARE.with(|square| {
+        let mut pass = Pass::new(target.w as f32, target.h as f32);
+        pass.draw(&Draw { blend: Blend::Erase, ..square.fill(shape, [1.0; 4]) });
+        pass.draw(&Draw { sampler: 0, ..square.image(shape, part, [1.0; 4]) });
+        pass.finish(target.id, None, &mut words);
+    });
+    crate::host::run(&words);
+}
+/// Copies the part of `from` at `x`, `y` that's `to`'s size to all of `to`, as it is.
+pub fn crop(from: &Texture, to: &Texture, x: u32, y: u32) {
+    let (w, h) = (from.w as f32, from.h as f32);
+    let uv = Affine { a: to.w as f32 / w, b: 0.0, c: 0.0, d: to.h as f32 / h, tx: x as f32 / w, ty: y as f32 / h };
+    let mut words = Vec::new();
+    SQUARE.with(|square| {
+        let mut pass = Pass::new(to.w as f32, to.h as f32);
+        let shape = Affine::rect(0.0, 0.0, to.w as f32, to.h as f32);
+        pass.draw(&Draw { sampler: 0, uv, ..square.image(shape, from, [1.0; 4]) });
+        pass.finish(to.id, Some([0.0; 4]), &mut words);
+    });
+    crate::host::run(&words);
+}

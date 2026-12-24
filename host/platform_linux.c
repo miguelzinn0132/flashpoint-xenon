@@ -1,3 +1,4 @@
+#include <sys/mman.h>
 // The PC build, to try the port without a console: draws off screen, with frames written as PPM files and a
 // controller played from a script.
 //   fpx-pc <root> [args...], with FPX_SHOTS=folder, FPX_SHOT_EVERY=n, FPX_FRAMES=n, FPX_MEMORY_MB=n and
@@ -139,3 +140,10 @@ int main(int argc, char **argv) {
 	wasm_run((s = getenv("FPX_MEMORY_MB")) ? (uint32_t)atoi(s) : 304);
 	platform_exit(0);
 }
+
+// Unreadable too while given back, so a test finds anything that still uses it.
+void platform_release(uint8_t *at, uint8_t *end) {
+	madvise(at, (size_t)(end - at), MADV_DONTNEED);
+	mprotect(at, (size_t)(end - at), PROT_NONE);
+}
+bool platform_retake(uint8_t *at, uint8_t *end) { return mprotect(at, (size_t)(end - at), PROT_READ | PROT_WRITE) == 0; }

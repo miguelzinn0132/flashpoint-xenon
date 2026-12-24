@@ -162,14 +162,19 @@ pub struct Texture {
 pub fn memory_free_mb() -> u32 {
     free_mb()
 }
+/// The game's memory that's in use, or free but not given back (crate::alloc::park).
 pub fn memory_used() -> usize {
-    std::arch::wasm32::memory_size::<0>() << 16
+    (std::arch::wasm32::memory_size::<0>() << 16) - crate::alloc::parked()
 }
 thread_local!(static TEXTURE_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
 /// What all textures take now.
 pub fn texture_bytes() -> usize {
     TEXTURE_BYTES.get()
 }
+/// The fewest pixels a picture has that a part is copied out of before it's read.
+const CROPPED_PIXELS: u32 = 256 * 256;
+/// The most pixels a picture has that's always written whole.
+const WHOLE_PIXELS: u32 = 256 * 256;
 impl Texture {
     pub fn new(w: u32, h: u32) -> Self {
         let t = Self { id: texture_create(w, h), w, h };
@@ -179,6 +184,10 @@ impl Texture {
     /// About what it takes: the console pads each side to 32.
     fn bytes(&self) -> usize {
         if self.id == 0 { 0 } else { self.w.next_multiple_of(32) as usize * self.h.next_multiple_of(32) as usize * 4 }
+    }
+    /// One of that size with no memory, as a picture whose pixels were packed away stands for.
+    pub fn none(w: u32, h: u32) -> Self {
+        Self { id: 0, w, h }
     }
     pub fn with_pixels(w: u32, h: u32, rgba: &[u8]) -> Self {
         let t = Self::new(w, h);
@@ -193,22 +202,43 @@ impl Texture {
         assert!(rgba.len() >= ((h - 1) * pitch + w * 4) as usize, "a write past its pixels");
         unsafe { texture_write(self.id, x, y, w, h, rgba.as_ptr(), pitch) }
     }
-    /// Writes a part of the whole picture that `rgba` is, out to the grid of 8 on which the console's GPU copies by
-    /// itself: off it the CPU does, at some 40 MB/s.
+    /// Writes a part of the whole picture that `rgba` is. The console's GPU writes only whole pictures in right (a
+    /// part, it put in the wrong place: Zombotron's ammunition and dead zombies, in stripes), and the CPU writes a part
+    /// by reading back each row it touches from the GPU's memory, slowly (Bloons TD 5's screen, a few small parts each
+    /// frame, at 4 frames a second); all of each of its 14 screen-sized layers each frame was 7. So a small picture,
+    /// or most of one, goes whole; else the part goes whole as a picture of its own, which the GPU draws in place.
     pub fn write_part(&self, x: u32, y: u32, w: u32, h: u32, rgba: &[u8]) {
         if w == 0 || h == 0 {
             return;
         }
-        let (left, top) = (x & !7, y & !7);
-        let (right, bottom) = ((x + w).next_multiple_of(8).min(self.w), (y + h).next_multiple_of(8).min(self.h));
-        let start = (top as usize * self.w as usize + left as usize) * 4;
-        self.write(left, top, right - left, bottom - top, &rgba[start..], self.w * 4);
+        if self.w * self.h <= WHOLE_PIXELS || 2 * w * h >= self.w * self.h {
+            return self.write(0, 0, self.w, self.h, rgba, self.w * 4);
+        }
+        let start = (y as usize * self.w as usize + x as usize) * 4;
+        let part = Texture::new(w, h);
+        if part.id == 0 {
+            return self.write(x, y, w, h, &rgba[start..], self.w * 4);
+        }
+        part.write(0, 0, w, h, &rgba[start..], self.w * 4);
+        crate::gfx::replace(self, &part, x, y);
     }
     pub fn read(&self, x: u32, y: u32, w: u32, h: u32) -> Vec<u8> {
         let mut out = vec![0u8; (w * h * 4) as usize];
-        if self.id != 0 && !out.is_empty() {
-            unsafe { texture_read(self.id, x, y, w, h, out.as_mut_ptr()) };
+        if self.id == 0 || out.is_empty() {
+            return out;
         }
+        // The console reads all of each row a part is in, from memory slow for the CPU (Bloons TD 5 reads a fourth of
+        // its 800x600 map's rows each frame a monkey is held, at 12 frames a second): the GPU copies the part to a
+        // picture of its own first, which is read whole.
+        if w < self.w && 2 * w * h <= self.w * self.h && self.w * self.h >= CROPPED_PIXELS {
+            let part = Texture::new(w, h);
+            if part.id != 0 {
+                crate::gfx::crop(self, &part, x, y);
+                unsafe { texture_read(part.id, 0, 0, w, h, out.as_mut_ptr()) };
+                return out;
+            }
+        }
+        unsafe { texture_read(self.id, x, y, w, h, out.as_mut_ptr()) };
         out
     }
 }

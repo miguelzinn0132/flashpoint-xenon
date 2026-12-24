@@ -37,6 +37,24 @@ U64 import_ticks(wasmModuleInstance *i) {
 
 U32 import_running(wasmModuleInstance *i) { (void)i; return platform_running(); }
 U32 import_free_mb(wasmModuleInstance *i) { (void)i; return platform_free_mb(0); }
+// The whole 64 KB pages of a block the game set aside: what it gives back.
+static bool inside(U32 p, U32 bytes, uint8_t **from, uint8_t **to) {
+	uintptr_t a = ((uintptr_t)at(p) + 0xFFFF) & ~(uintptr_t)0xFFFF, b = ((uintptr_t)at(p) + bytes) & ~(uintptr_t)0xFFFF;
+	*from = (uint8_t *)a, *to = (uint8_t *)b;
+	return b > a;
+}
+U32 import_release(wasmModuleInstance *i, U32 p, U32 bytes) {
+	(void)i;
+	uint8_t *a, *b;
+	if (!inside(p, bytes, &a, &b)) return 0;
+	platform_release(a, b);
+	return (U32)(b - a);
+}
+U32 import_retake(wasmModuleInstance *i, U32 p, U32 bytes) {
+	(void)i;
+	uint8_t *a, *b;
+	return !inside(p, bytes, &a, &b) || platform_retake(a, b);
+}
 U32 import_pad_read(wasmModuleInstance *i, U32 index, U32 p) {
 	(void)i;
 	int32_t state[7];

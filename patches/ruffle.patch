@@ -11553,6 +11553,45 @@ index de30980a..a2d29319 100644
  
                          Ok(round_to_even(value.coerce_to_number(activation)?).into())
                      })
+diff --git a/core/src/avm2/globals/flash/utils.as b/core/src/avm2/globals/flash/utils.as
+index 567edd75..d2700233 100644
+--- a/core/src/avm2/globals/flash/utils.as
++++ b/core/src/avm2/globals/flash/utils.as
+@@ -14,8 +14,33 @@ package flash.utils {
+             throw new TypeError("Error #1010: A term is undefined and has no properties.", 1010);
+         }
+ 
+-        return avmplus.describeType(value, avmplus.FLASH10_FLAGS);
++        // Built from scratch, a description takes two whole trees of objects first (describeTypeJSON), all for the
++        // collector: games that copy objects by it, as Bloons TD 5's ObjectHelper.clone does thousands of times as
++        // it starts, filled the console's memory within one frame. So a class's is built once, and each call has a
++        // copy of it, which is as new as ever.
++        var cache:Dictionary = null;
++        var key:* = null;
++        if (value is Class) {
++            cache = describedClasses;
++            key = value;
++        } else if (value != null && typeof value == "object" && !(value is XML) && !(value is XMLList) && !(value is Proxy)) {
++            // A dynamic object can say anything is its constructor: the name has to be its class's too.
++            var made:* = value.constructor;
++            if (made is Class && getQualifiedClassName(made) == getQualifiedClassName(value)) {
++                cache = describedInstances;
++                key = made;
++            }
++        }
++        if (cache == null) {
++            return avmplus.describeType(value, avmplus.FLASH10_FLAGS);
++        }
++        if (!(key in cache)) {
++            cache[key] = avmplus.describeType(value, avmplus.FLASH10_FLAGS);
++        }
++        return XML(cache[key]).copy();
+     }
++    internal const describedClasses:Dictionary = new Dictionary();
++    internal const describedInstances:Dictionary = new Dictionary();
+ 
+     public native function setInterval(closure:Function, delay:Number, ...arguments):uint;
+     public native function clearInterval(id:uint):void;
 diff --git a/core/src/avm2/globals/function.rs b/core/src/avm2/globals/function.rs
 index 842e87e3..5a9b5032 100644
 --- a/core/src/avm2/globals/function.rs
@@ -17350,7 +17389,7 @@ index 851671aa..34169f9d 100644
      }
  }
 diff --git a/core/src/bitmap/operations.rs b/core/src/bitmap/operations.rs
-index 206ed5b4..54000ed6 100644
+index 206ed5b4..565ef2ef 100644
 --- a/core/src/bitmap/operations.rs
 +++ b/core/src/bitmap/operations.rs
 @@ -26,6 +26,9 @@ use std::cell::{Ref, RefMut};
@@ -17405,10 +17444,10 @@ index 206ed5b4..54000ed6 100644
 +    // Where the target's newest pixels are on the GPU, the copy is drawn there too, as getting them back to copy on the
 +    // CPU is slow, and a game that draws and copies onto the same picture each frame would wait for that each time. A
 +    // copy that doesn't blend is the same as a draw if the source is opaque.
-+    if (blend || !source_transparency)
-+        && !source_bitmap.ptr_eq(target)
-+        && !target.can_read(dest_region)
-+    {
++    // Any of them: a write on the CPU first brings back all that the GPU drew, wherever it is (Bloons TD 5 draws a tower's
++    // range and puts back its map beside it, each frame one is held).
++    let whole = PixelRegion::for_whole_size(target.width(), target.height());
++    if (blend || !source_transparency) && !source_bitmap.ptr_eq(target) && !target.can_read(whole) {
 +        let pixels = |n: u32| Twips::from_pixels_i32(n as i32);
 +        let transform = Transform {
 +            matrix: Matrix::translate(
@@ -17442,16 +17481,43 @@ index 206ed5b4..54000ed6 100644
      copy_on_cpu(
          context.gc(),
          context.renderer,
-@@ -1080,7 +1122,7 @@ pub fn copy_pixels<'gc>(
+@@ -1080,8 +1122,34 @@ pub fn copy_pixels<'gc>(
          target,
          source_region,
          dest_region,
 -        (source_transparency && !transparency) || merge_alpha,
 +        blend,
      );
++    shed_after_cpu_write(context, target);
++}
++
++/// Pictures of at least this many pixels shed after a copy on the CPU.
++const SHED_PIXELS: u32 = 64 * 64;
++
++/// Once the CPU has written a picture, as copyPixels does to a new one, it's on the GPU too, and if no script has
++/// read it the CPU's pixels go, as after a draw (`can_shed`): Bloons TD 5 copies each frame of each animation it shows
++/// into a picture of its own as a level starts, some 1,000 of them in one frame, whose pixels nothing reads again, and
++/// that with them didn't fit. The GPU's come back if a script asks, once: a picture read keeps its pixels from then.
++fn shed_after_cpu_write<'gc>(context: &mut UpdateContext<'gc>, target: BitmapData<'gc>) {
++    if target.width() * target.height() < SHED_PIXELS || target.disposed() {
++        return;
++    }
++    let handle = target.bitmap_handle(context.gc(), context.renderer);
++    let (lock, _) = target.before_gpu_draw(context.gc());
++    let mut write = lock.borrow_mut(context.gc());
++    if !write.can_shed() {
++        return;
++    }
++    let whole = write.full_region();
++    let quality = context.stage.quality();
++    if let Some(sync) = context.renderer.render_offscreen(handle, CommandList::new(), quality, whole) {
++        write.set_gpu_dirty(context.gc(), sync, whole);
++        write.shed();
++    }
  }
  
-@@ -1705,21 +1747,42 @@ fn blend_and_transform<'gc>(
+ #[expect(clippy::too_many_arguments)]
+@@ -1705,21 +1773,42 @@ fn blend_and_transform<'gc>(
      } else {
          let source = source.read_area(source_region, context.renderer);
          let opaque = !dest.transparency();
@@ -17509,7 +17575,7 @@ index 206ed5b4..54000ed6 100644
          }
      }
  
-@@ -1898,8 +1961,12 @@ pub fn draw<'gc>(
+@@ -1898,8 +1987,12 @@ pub fn draw<'gc>(
          commands
      };
  
@@ -17523,7 +17589,7 @@ index 206ed5b4..54000ed6 100644
      // If we have another dirty area to preserve, expand this to include it
      if let Some(old) = include_dirty_area {
          dirty_region.union(old);
-@@ -1916,6 +1983,9 @@ pub fn draw<'gc>(
+@@ -1916,6 +2009,9 @@ pub fn draw<'gc>(
      match image {
          Some(sync_handle) => {
              write.set_gpu_dirty(context.gc(), sync_handle, dirty_region);
@@ -18913,7 +18979,7 @@ index c4b25cbb..4770fcb2 100644
              && url.scheme() == "file"
          {
 diff --git a/core/src/player.rs b/core/src/player.rs
-index 2ff44500..9e8e9040 100644
+index 2ff44500..f6e0a951 100644
 --- a/core/src/player.rs
 +++ b/core/src/player.rs
 @@ -340,6 +340,10 @@ pub struct Player {
@@ -18927,7 +18993,22 @@ index 2ff44500..9e8e9040 100644
      renderer: Box<dyn RenderBackend>,
      audio: Box<dyn AudioBackend>,
      navigator: Box<dyn NavigatorBackend>,
-@@ -1526,7 +1530,14 @@ impl Player {
+@@ -1176,11 +1180,14 @@ impl Player {
+                     ],
+                 );
+ 
++                // Flash Player takes the focus off an object taken off the stage, and its keys go to the stage:
++                // Zombotron's level box, clicked, kept the focus as the level began, which heard no keys.
+                 let target_object = activation
+                     .context
+                     .focus_tracker
+                     .get()
+                     .map(|o| o.as_displayobject())
++                    .filter(|o| o.is_on_stage(activation.context))
+                     .unwrap_or_else(|| activation.context.stage.into());
+ 
+                 if target_object.movie().is_action_script_3() {
+@@ -1526,7 +1533,14 @@ impl Player {
                  && changed_mouse_buttons.is_empty()
                  && context.mouse_data.hovered.is_some();
  
@@ -18943,7 +19024,7 @@ index 2ff44500..9e8e9040 100644
                  run_mouse_pick(context, true)
              } else {
                  None
-@@ -2027,6 +2038,7 @@ impl Player {
+@@ -2027,6 +2041,7 @@ impl Player {
              return;
          }
  
@@ -18951,7 +19032,7 @@ index 2ff44500..9e8e9040 100644
          self.update(|context| {
              // TODO: Is this order correct?
              run_all_phases_avm2(context);
-@@ -2419,7 +2431,9 @@ impl Player {
+@@ -2419,7 +2434,9 @@ impl Player {
          self.mutate_with_update_context(|context| {
              Self::update_drag(context);
          });
@@ -18962,13 +19043,18 @@ index 2ff44500..9e8e9040 100644
  
          // GC
          self.gc_arena.borrow_mut().collect_debt();
-@@ -2427,6 +2441,15 @@ impl Player {
+@@ -2427,6 +2444,20 @@ impl Player {
          rval
      }
  
 +    /// Drops what nothing uses any more, now. The arena goes by its own memory, not by the renderer's.
 +    pub fn collect_garbage(&mut self) {
 +        self.gc_arena.borrow_mut().finish_cycle();
++    }
++    /// The collector's usual pace, for a game near the end of its memory: the one set at the start lets a third more
++    /// pile up for speed.
++    pub fn collect_at_usual_pace(&self) {
++        self.gc_arena.borrow().metrics().set_pacing(Default::default());
 +    }
 +    /// How many objects of all kinds there are, with those that nothing uses any more.
 +    pub fn object_count(&self) -> usize {
@@ -18978,7 +19064,7 @@ index 2ff44500..9e8e9040 100644
      pub fn flush_shared_objects(&mut self) {
          self.update(|context| {
              if let Some(mut avm1_activation) =
-@@ -3127,6 +3150,7 @@ impl PlayerBuilder {
+@@ -3127,6 +3158,7 @@ impl PlayerBuilder {
                      RunState::Suspended
                  },
                  needs_render: true,
@@ -18986,7 +19072,7 @@ index 2ff44500..9e8e9040 100644
                  self_reference: self_ref.clone(),
                  load_behavior: self.load_behavior,
                  spoofed_url: self.spoofed_url.clone(),
-@@ -3154,6 +3178,17 @@ impl PlayerBuilder {
+@@ -3154,6 +3186,17 @@ impl PlayerBuilder {
          // Finalize configuration and load the movie.
          let mut player_lock = player.lock().unwrap();
  

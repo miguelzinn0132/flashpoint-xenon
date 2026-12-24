@@ -72,6 +72,10 @@ void platform_thread_started(unsigned n);
 bool platform_wants_frame(unsigned frame);
 void platform_frame(unsigned frame, const uint8_t *bgra, uint32_t width, uint32_t height);
 _Noreturn void platform_exit(int code);
+// The pages from `at` to `end`, whole 64 KB ones in the game's memory: given back to the console, unread till they're
+// taken again (with zeros), which can fail for want of room.
+void platform_release(uint8_t *at, uint8_t *end);
+bool platform_retake(uint8_t *at, uint8_t *end);
 // net.c: the certificates' file, on the host's side.
 void net_init(const char *certificates);
 // A path the game gives, below the root.

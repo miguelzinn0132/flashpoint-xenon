@@ -224,6 +224,10 @@ const NEW_PICTURES: usize = 16 << 20;
 /// last left: going a step at a time, it lets what a game throws away pile up faster than it goes (Zombotron's level 1,
 /// some 6 MB a minute more until the console has none), and the game's memory never gets smaller.
 const SHORT_MB: u32 = 64;
+/// The game's own memory, and how near its end it collects as when the console is short (Bloons TD 5, whose
+/// objects swing by some 200,000 as it plays, filled its own before the console's).
+const GAME_MB: usize = 304;
+const NEAR_END_MB: usize = 40;
 /// Fewer objects than this aren't worth a whole collection.
 const FEW_OBJECTS: usize = 50_000;
 
@@ -232,6 +236,8 @@ pub struct Session {
     settled: usize,
     /// How many objects the collector left when last made to finish.
     collected: usize,
+    /// Whether the collector went back to its usual pace.
+    usual_pace: bool,
     /// Each player's, as Settings has them.
     binds: [Binds; PLAYERS],
     /// How much faster than usual each player's pointer moves.
@@ -308,6 +314,7 @@ impl Session {
         Ok(Self {
             settled: host::texture_bytes(),
             collected: 0,
+            usual_pace: false,
             binds: std::array::from_fn(|n| settings.binds(Some(id), n)),
             mouse_speeds: mouse_speeds(id, settings),
             quality,
@@ -454,7 +461,8 @@ impl Session {
         let mut p = self.player.lock().unwrap();
         p.tick(FloatDuration::from_std(dt));
         let shown = p.mutate_with_update_context(|context| context.stage.shown_bounds());
-        let (left, top) = (shown.x_min.to_pixels().max(0.0) as f32, shown.y_min.to_pixels().max(0.0) as f32);
+        // A pixel inside on every side: on the edge itself, rounding may put it just outside (Zombotron's aim, at the left).
+        let (left, top) = (shown.x_min.to_pixels().max(0.0) as f32 + 1.0, shown.y_min.to_pixels().max(0.0) as f32 + 1.0);
         let (right, bottom) = ((shown.x_max.to_pixels() as f32 - 1.0).min(WIDTH - 1.0), (shown.y_max.to_pixels() as f32 - 1.0).min(HEIGHT - 1.0));
         if left < right && top < bottom && self.shown != (left, top, right, bottom) {
             self.shown = (left, top, right, bottom);
@@ -472,7 +480,12 @@ impl Session {
             eprintln!("pictures took {} MB, now {} MB; {} ms to look", bytes >> 20, self.settled >> 20, began.elapsed().as_millis());
         }
         let objects = p.object_count();
-        if objects > FEW_OBJECTS.max(self.collected + self.collected / 2) && host::memory_free_mb() < SHORT_MB {
+        let near_end = host::memory_used() >> 20 >= GAME_MB - NEAR_END_MB;
+        if near_end && !self.usual_pace {
+            p.collect_at_usual_pace();
+            self.usual_pace = true;
+        }
+        if objects > FEW_OBJECTS.max(self.collected + self.collected / 2) && (host::memory_free_mb() < SHORT_MB || near_end) {
             let began = Instant::now();
             p.collect_garbage();
             self.collected = p.object_count();
@@ -485,6 +498,10 @@ impl Session {
                 busy.as_secs_f32() / since.elapsed().as_secs_f32() * 100.0,
                 drawing.as_secs_f32() / since.elapsed().as_secs_f32() * 100.0, p.frame_rate());
             eprintln!("{} objects; {} MB of memory", p.object_count(), host::memory_used() >> 20);
+            let (packed, mb) = crate::stamp::packed();
+            if packed > 0 {
+                eprintln!("{packed} pictures packed away, in {mb} MB, with {} MB free", host::memory_free_mb());
+            }
             if let Some(done) = host::recompiled() {
                 eprintln!("recompiler: {done}");
             }
