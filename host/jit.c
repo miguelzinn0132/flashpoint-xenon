@@ -363,6 +363,8 @@ JitEnd jit_reference(const JitCode *code, uint32_t ip, uint32_t locals, uint32_t
 			if (tag(y) != T_OBJECT || rd32(y + 4) != (o.a ? jit_layout.vector : jit_layout.array)) LEAVE;
 			v = rd32(y + 8);
 			if (!o.a && rd32(v + jit_layout.array_sparse)) LEAVE;
+			// A vector with none of its values there may have them packed (core/src/avm2/vector.rs), its length elsewhere.
+			if (o.a && !rd32(v + jit_layout.vector_count)) LEAVE;
 			put(y, T_INT, rd32(v + (o.a ? jit_layout.vector_count : jit_layout.array_count)));
 			break;
 		case J_FINITE:

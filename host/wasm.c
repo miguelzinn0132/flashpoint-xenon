@@ -143,7 +143,10 @@ U32 wasmMemoryAtomicNotify(wasmMemory *m, WasmMemoryAddress address, U32 count) 
 }
 
 // w2c2's memory.grow asks this (tools/build.sh gen), with the memory's lock held.
-int game_memory_grow(U64 bytes) { return platform_memory_grow(bytes); }
+// Held while the game parks its free memory (player/src/alloc.rs), which tries for blocks larger than there may be.
+static bool growth_held;
+void game_memory_hold(bool held) { __atomic_store_n(&growth_held, held, __ATOMIC_RELEASE); }
+int game_memory_grow(U64 bytes) { return !__atomic_load_n(&growth_held, __ATOMIC_ACQUIRE) && platform_memory_grow(bytes); }
 
 void wasm_run(uint32_t memory_mb) {
 	for (int i = 0; i < BUCKETS; i++) pthread_mutex_init(&buckets[i].lock, NULL);

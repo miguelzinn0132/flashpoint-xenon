@@ -147,7 +147,11 @@ static VkDeviceMemory allocate(VkMemoryRequirements need, VkMemoryPropertyFlags 
 			if (!(need.memoryTypeBits >> i & 1) || (have.memoryTypes[i].propertyFlags & want) != want) continue;
 			VkMemoryAllocateInfo info = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, need.size, i};
 			VkDeviceMemory memory;
+			// Where there's a swap, it keeps some memory free for the console beside what this takes.
+			platform_make_room((uint32_t)need.size);
 			if (!vkAllocateMemory(device, &info, NULL, &memory)) return memory;
+			// Short: some of the game's memory goes to the swap file, where there is one, and it's tried again.
+			if (platform_make_room((uint32_t)need.size) && !vkAllocateMemory(device, &info, NULL, &memory)) return memory;
 		}
 	return VK_NULL_HANDLE;
 }

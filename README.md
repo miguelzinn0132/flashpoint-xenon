@@ -110,8 +110,10 @@ For how specific games run, see [COMPATIBILITY.md](COMPATIBILITY.md).
 
 - Speed: most games made for Flash Player run well, but heavy ones run slower than on a PC. Games that draw their whole
   screen in software, or that run a lot of physics (Crush the Castle at the start of a level), can be slow.
-- Memory: the console has 512 MB in all. A game that keeps a very large number of pictures, such as Zombotron, can run
-  out and close.
+- Memory: the console has 512 MB in all. When a game needs more, part of its memory goes to a swap file
+  (`swap.bin`, beside `default.xex`, up to 512 MB). The game can freeze or slow down while the swap works, and a warning
+  says so at the top of the screen. You can turn the swap off in Options, Graphics; games that need more memory
+  then close instead.
 - Not supported: Stage3D, Pixel Bender, filters (glow, blur, drop shadow), and the Overlay, Hard Light and Difference
   blend modes. Darken is drawn as Multiply.
 - Only Flash games, and only those whose files are in Flashpoint's download or on its legacy server. Games never reach the
@@ -128,9 +130,11 @@ You need:
 
 - Rust 1.100.1 with the `wasm32-wasip1-threads` target
 - [w2c2](https://github.com/turbolent/w2c2) and [wabt](https://github.com/WebAssembly/wabt)
-- xsdk and its GCC, and vulkan4xenon
+- [xsdk-edge](https://github.com/miguelzinn0132/xsdk-edge) (xsdk with a swap file, among other things) and its GCC, and
+  vulkan4xenon
 
-`tools/build.sh` looks for them in `~/Tools` and `~/Git`; set `W2C2`, `WABT`, `XSDK` and `V4X` to use other places.
+`tools/build.sh` looks for them in `~/Tools`, `~/Git` and `~/xsdk-edge-gcc`; set `W2C2`, `WABT`, `XSDK`, `XSDK_GCC` and
+`V4X` to use other places.
 
     tools/fetch.sh            # Ruffle, gc-arena, curl and Mbed TLS at the right versions, with this project's patches
     tools/build.sh net

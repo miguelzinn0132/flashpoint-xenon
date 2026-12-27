@@ -73,8 +73,21 @@ struct Navigator {
 }
 struct Response {
     url: String,
-    body: Option<Vec<u8>>,
+    body: Option<Body>,
     length: u64,
+}
+/// A file's body: in memory, or the file in the game's folder, read only when it's wanted.
+enum Body {
+    Bytes(Vec<u8>),
+    File(String),
+}
+impl Body {
+    fn bytes(self) -> Result<Vec<u8>, Error> {
+        match self {
+            Body::Bytes(b) => Ok(b),
+            Body::File(path) => std::fs::read(path).map_err(|e| Error::FetchError(e.to_string())),
+        }
+    }
 }
 impl SuccessResponse for Response {
     fn url(&self) -> Cow<'_, str> {
@@ -84,7 +97,7 @@ impl SuccessResponse for Response {
         self.url = url;
     }
     fn body(self: Box<Self>) -> OwnedFuture<Vec<u8>, Error> {
-        Box::pin(async move { Ok(self.body.unwrap_or_default()) })
+        Box::pin(async move { self.body.map_or(Ok(Vec::new()), Body::bytes) })
     }
     fn text_encoding(&self) -> Option<&'static encoding_rs::Encoding> {
         None
@@ -96,11 +109,18 @@ impl SuccessResponse for Response {
         false
     }
     fn next_chunk(&mut self) -> OwnedFuture<Option<Vec<u8>>, Error> {
-        let body = self.body.take().filter(|b| !b.is_empty());
-        Box::pin(async move { Ok(body) })
+        let body = self.body.take().map(Body::bytes);
+        Box::pin(async move { body.transpose().map(|b| b.filter(|b| !b.is_empty())) })
     }
     fn expected_length(&self) -> Result<Option<u64>, Error> {
         Ok(Some(self.length))
+    }
+    fn take_file(&mut self) -> Option<(Box<dyn std::io::Read>, u64)> {
+        let Some(Body::File(path)) = &self.body else { return None };
+        // On failure the body is read the usual way, which says why.
+        let file = std::fs::File::open(path).ok()?;
+        self.body = None;
+        Some((Box::new(std::io::BufReader::with_capacity(64 << 10, file)), self.length))
     }
 }
 
@@ -109,9 +129,12 @@ fn file_name(url: &Url) -> Option<String> {
     matches!(url.scheme(), "http" | "https").then(|| format!("{}{}", url.host_str().unwrap_or(""), url.path()))
 }
 /// The body of a file, from the game's folder or, once, from Flashpoint's legacy server. A game never reaches the live web.
-async fn fetch_file(files: Files, legacy: String, workers: Workers, name: String) -> Result<Vec<u8>, String> {
+async fn fetch_file(files: Files, legacy: String, workers: Workers, name: String) -> Result<(Body, u64), String> {
     match files.find(&name) {
-        Lookup::Here(path) => return std::fs::read(path).map_err(|e| e.to_string()),
+        Lookup::Here(path) => {
+            let length = std::fs::metadata(&path).map_err(|e| e.to_string())?.len();
+            return Ok((Body::File(path), length));
+        }
         Lookup::Missing => return Err("not in the archive".into()),
         Lookup::Unknown if !legacy.starts_with("https://") => return Err("not in the GameZIP".into()),
         Lookup::Unknown => {}
@@ -124,7 +147,8 @@ async fn fetch_file(files: Files, legacy: String, workers: Workers, name: String
     match receiver.await {
         Ok(Ok(body)) => {
             files.keep(&name, &body);
-            Ok(body)
+            let length = body.len() as u64;
+            Ok((Body::Bytes(body), length))
         }
         Ok(Err(e)) => {
             if matches!(e, Failure::Status(_)) {
@@ -148,7 +172,7 @@ impl NavigatorBackend for Navigator {
                 return Err(ErrorResponse { url, error: Error::FetchError("not a web address".into()) });
             };
             match fetch_file(files, legacy, workers, name).await {
-                Ok(body) => Ok(Box::new(Response { url, length: body.len() as u64, body: Some(body) }) as Box<dyn SuccessResponse>),
+                Ok((body, length)) => Ok(Box::new(Response { url, length, body: Some(body) }) as Box<dyn SuccessResponse>),
                 Err(why) => {
                     eprintln!("{url}: {why}");
                     Err(ErrorResponse { url, error: Error::FetchError(why) })
@@ -224,10 +248,11 @@ const NEW_PICTURES: usize = 16 << 20;
 /// last left: going a step at a time, it lets what a game throws away pile up faster than it goes (Zombotron's level 1,
 /// some 6 MB a minute more until the console has none), and the game's memory never gets smaller.
 const SHORT_MB: u32 = 64;
-/// The game's own memory, and how near its end it collects as when the console is short (Bloons TD 5, whose
-/// objects swing by some 200,000 as it plays, filled its own before the console's).
-const GAME_MB: usize = 304;
-const NEAR_END_MB: usize = 40;
+/// Past this much of its own memory, a game collects as when the console is short (Bloons TD 5, whose objects swing by
+/// some 200,000 as it plays, filled its own before the console's). Its memory goes to 512 MB with xsdk-edge's swap, but
+/// this stays where everything still fits in the console's: only what the collector can't free in time goes to the
+/// slow swap file.
+const COLLECT_FROM_MB: usize = 264;
 /// Fewer objects than this aren't worth a whole collection.
 const FEW_OBJECTS: usize = 50_000;
 
@@ -259,6 +284,12 @@ pub struct Session {
     mouse: (f32, f32),
     /// Where the game shows on the screen, left, top, right and bottom: the pointers stay within it.
     shown: (f32, f32, f32, f32),
+    /// A button of the launcher's drawn over the game, x, y, width and height: a left click on it is the launcher's,
+    /// and sets `button_pressed`.
+    pub button: Option<(f32, f32, f32, f32)>,
+    pub button_pressed: bool,
+    /// The players whose left button went down on that button: its release is the launcher's too.
+    on_button: [bool; PLAYERS],
     /// Of each controller.
     quiet: [u32; PLAYERS],
     held: Vec<Key>,
@@ -325,6 +356,9 @@ impl Session {
             last: Instant::now(),
             pointers: [(WIDTH / 2.0, HEIGHT / 2.0); PLAYERS],
             shown: (0.0, 0.0, WIDTH - 1.0, HEIGHT - 1.0),
+            button: None,
+            button_pressed: false,
+            on_button: [false; PLAYERS],
             pointed: [None; PLAYERS],
             clicking: [[false; 2]; PLAYERS],
             mouse: (WIDTH / 2.0, HEIGHT / 2.0),
@@ -369,6 +403,10 @@ impl Session {
     /// A text from the on-screen keyboard, which the game gets a letter at a time.
     pub fn type_text(&mut self, text: Vec<char>) {
         self.typing.extend(text);
+    }
+    /// The top of the game on the screen.
+    pub fn top(&self) -> f32 {
+        self.shown.1 - 1.0
     }
     pub fn input(&mut self, pads: &Pads, dt: f32) {
         if let Some(c) = self.typing.pop_front() {
@@ -435,6 +473,17 @@ impl Session {
             }
             self.clicking[player][n] = clicks[n];
             self.pointed[player] = Some(Instant::now());
+            if n == 0 {
+                let (x, y) = self.pointers[player];
+                if clicks[0] && self.button.is_some_and(|(bx, by, bw, bh)| x >= bx && x < bx + bw && y >= by && y < by + bh) {
+                    self.on_button[player] = true;
+                    self.button_pressed = true;
+                    continue;
+                }
+                if !clicks[0] && std::mem::take(&mut self.on_button[player]) {
+                    continue;
+                }
+            }
             // The game's button is down while any player's is.
             if self.clicking.iter().enumerate().any(|(p, c)| p != player && c[n]) {
                 continue;
@@ -480,7 +529,7 @@ impl Session {
             eprintln!("pictures took {} MB, now {} MB; {} ms to look", bytes >> 20, self.settled >> 20, began.elapsed().as_millis());
         }
         let objects = p.object_count();
-        let near_end = host::memory_used() >> 20 >= GAME_MB - NEAR_END_MB;
+        let near_end = host::memory_used() >> 20 >= COLLECT_FROM_MB;
         if near_end && !self.usual_pace {
             p.collect_at_usual_pace();
             self.usual_pace = true;

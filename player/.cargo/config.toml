@@ -7,4 +7,4 @@ RUSTC_BOOTSTRAP = "parking_lot_core"
 
 [target.wasm32-wasip1-threads]
 # ActionScript's calls nest deep, and the memory's most is what the host sets aside.
-rustflags = ["-Clink-arg=-zstack-size=4194304", "-Clink-arg=--max-memory=318767104"]
+rustflags = ["-Clink-arg=-zstack-size=4194304", "-Clink-arg=--max-memory=536870912"]

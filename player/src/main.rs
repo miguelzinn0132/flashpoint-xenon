@@ -53,6 +53,25 @@ impl Presses {
     }
 }
 
+/// The swap warning's bar alone, read back from the GPU, where there's a swap: the host draws it over the frame on screen
+/// when pages go out, for a game stuck in one long frame then draws none of its own (Bloons TD 5's map pages).
+fn swap_banner(canvas: &mut Canvas) -> Option<Vec<u8>> {
+    if !host::memory_swap_ready() {
+        return None;
+    }
+    let (w, h) = (ui::SWAP_BAR.0 as u32, ui::SWAP_BAR.1 as u32);
+    let texture = host::Texture::new(w, h);
+    if texture.id == 0 {
+        return None;
+    }
+    let mut pass = Pass::new(w as f32, h as f32);
+    canvas.swap_bar(&mut pass, 0.0, 0.0);
+    let mut words = Vec::new();
+    pass.finish(texture.id, Some([0.0; 4]), &mut words);
+    host::run(&words);
+    Some(texture.read(0, 0, w, h))
+}
+
 fn show(canvas: &mut Canvas, mut words: Vec<u32>, pass: Pass, clear: [f32; 4]) {
     pass.finish(0, Some(clear), &mut words);
     host::run(&words);
@@ -72,12 +91,19 @@ fn play(id: &str, title: &str, canvas: &mut Canvas, workers: &net::Workers, spea
         // For a crash report: which game the log's lines after this are from.
         eprintln!("playing: {title} ({id})");
         let mut session = Session::start(id, workers, speaker, settings)?;
+        // The swap warning for the host to draw over the frame on screen as pages go out, kept where it goes.
+        let banner = swap_banner(canvas);
+        let mut banner_top = f32::NAN;
         // Played now; the time is counted while the menu is closed, and kept a minute at a time and at the end.
         settings.add_playtime(id, 0);
         let mut ran = Duration::ZERO;
         let (mut presses, mut menu, mut last) = (Presses { held: u32::MAX, since: None }, None::<Menu>, Instant::now());
         let mut pointer_shown = [false; keys::PLAYERS];
         let mut fps_shown = 0;
+        let mut swap_shown = false;
+        // Closed with its X, the warning stays away until the swap is empty again.
+        let mut swap_closed = false;
+        let mut swap_hover = false;
         let steady = std::env::var_os("FPX_STEADY_POINTER").is_some();
         while host::is_running() {
             let pad = host::read_pads();
@@ -124,10 +150,39 @@ fn play(id: &str, title: &str, canvas: &mut Canvas, workers: &net::Workers, spea
                 menu = Some(Menu::keyboard(id, title));
             } else {
                 let before = session.pointers;
+                if let Some(rgba) = &banner
+                    && session.top() != banner_top
+                {
+                    banner_top = session.top();
+                    let (x, y) = ui::Canvas::swap_bar_at(banner_top);
+                    host::set_swap_banner(rgba, ui::SWAP_BAR.0 as u32, ui::SWAP_BAR.1 as u32, x as u32, y as u32);
+                }
+                session.button = swap_shown.then(|| ui::Canvas::swap_close(session.top()));
                 session.input(&pad, dt);
+                if std::mem::take(&mut session.button_pressed) {
+                    swap_closed = true;
+                }
                 let visible = session.pointed.map(|t| t.is_some_and(|t| t.elapsed() < Duration::from_secs(4)));
                 draw = session.tick() || before != session.pointers || visible != pointer_shown;
                 draw |= settings.show_fps && session.fps() != fps_shown;
+                // Shown from a little before the swap starts: a game that needs much more at once can stop for a
+                // long time while pages go to the drive, drawing nothing new (at 128 MB free, it was up all through
+                // Bloons TD 5's menus).
+                let near_full = host::memory_swap_ready()
+                    && (host::memory_swapped_mb() > 0 || host::memory_free_mb() < SWAP_WARNING_FREE_MB);
+                swap_closed &= near_full;
+                let showing = near_full && !swap_closed;
+                draw |= showing != swap_shown;
+                swap_shown = showing;
+                // Lit while a pointer that's showing is over the X.
+                let (bx, by, bw, bh) = ui::Canvas::swap_close(session.top());
+                let hover = showing
+                    && (0..keys::PLAYERS).any(|n| {
+                        let (x, y) = session.pointers[n];
+                        visible[n] && x >= bx && x < bx + bw && y >= by && y < by + bh
+                    });
+                draw |= hover != swap_hover;
+                swap_hover = hover;
                 pointer_shown = visible;
             }
             if !draw {
@@ -141,6 +196,9 @@ fn play(id: &str, title: &str, canvas: &mut Canvas, workers: &net::Workers, spea
             if settings.show_fps {
                 fps_shown = session.fps();
                 canvas.fps(&mut pass, fps_shown);
+            }
+            if swap_shown {
+                canvas.swap_warning(&mut pass, session.top(), swap_hover);
             }
             if let Some(menu) = &menu {
                 menu.draw(canvas, &mut pass, settings);
@@ -159,6 +217,9 @@ fn play(id: &str, title: &str, canvas: &mut Canvas, workers: &net::Workers, spea
     }
 }
 
+/// With less than this free and a swap file, the swap warning is up.
+const SWAP_WARNING_FREE_MB: u32 = 64;
+
 #[global_allocator]
 static BLOCKS: alloc::Blocks = alloc::Blocks;
 
@@ -166,6 +227,7 @@ fn main() {
     alloc::keep_blocks();
     host::blend_natively();
     let mut settings = settings::Settings::load();
+    host::set_swap(settings.swap);
     let workers = net::Workers::new();
     let speaker = game::speaker();
     let mut canvas = Canvas::new();

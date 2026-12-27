@@ -41,6 +41,7 @@ void host_fail(const char *format, ...) {
 	char line[512];
 	vsnprintf(line, sizeof line, format, a);
 	va_end(a);
+	if (!crash_first()) abort();
 	fprintf(stderr, "host FAILED: %s\n", line);
 	crash_write(line);
 	abort();
@@ -150,3 +151,12 @@ void platform_release(uint8_t *at, uint8_t *end) {
 	mprotect(at, (size_t)(end - at), PROT_NONE);
 }
 bool platform_retake(uint8_t *at, uint8_t *end) { return mprotect(at, (size_t)(end - at), PROT_READ | PROT_WRITE) == 0; }
+bool platform_make_room(uint32_t bytes) { (void)bytes; return false; }
+void platform_kernel_uses(const void *at, uint32_t bytes) { (void)at, (void)bytes; }
+void platform_kernel_done(const void *at, uint32_t bytes) { (void)at, (void)bytes; }
+uint32_t platform_swapped_mb(void) { return 0; }
+bool platform_swap_ready(void) { return false; }
+bool platform_swap_set(bool on) { (void)on; return false; }
+void platform_swap_banner(const uint8_t *rgba, uint32_t w, uint32_t h, uint32_t x, uint32_t y) {
+	(void)rgba, (void)w, (void)h, (void)x, (void)y;
+}

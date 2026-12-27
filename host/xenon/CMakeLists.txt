@@ -12,8 +12,9 @@ set(GAME "${PORT}/build/gen")
 if(PROFILE)
 	set(GAME "${PORT}/build/gen-profile")
 endif()
-# Not a cache entry, so a build folder made before can't keep an older amount.
-set(GAME_MEMORY_MB 304)
+# Not a cache entry, so a build folder made before can't keep an older amount. More than the console has free beside
+# textures: xsdk-edge's swap sends pages to a file beside the .xex when it runs short (host/platform_xenon.c).
+set(GAME_MEMORY_MB 512)
 set(CMAKE_C_COMPILER_LAUNCHER python3 "${PORT}/tools/cr0_cc.py")
 file(GLOB GEN CONFIGURE_DEPENDS "${GAME}/*.c")
 string(TIMESTAMP BUILD_TIME "%s" UTC)

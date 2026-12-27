@@ -1815,6 +1815,8 @@ static void one(const JitOp *o, bool next_starts) {
 		if (!need_kind(x, o->a ? jit_layout.vector : jit_layout.array)) break;
 		const unsigned p = int_of(x);
 		if (!o->a) object_word(T1, p, jit_layout.array_sparse), cmplwi(T1, 0), leave_if(false, EQUAL);
+		// A vector with none of its values there may have them packed (core/src/avm2/vector.rs), its length elsewhere.
+		if (o->a) object_word(T1, p, jit_layout.vector_count), cmplwi(T1, 0), leave_if(true, EQUAL);
 		r = general_register();
 		object_word(r, p, o->a ? jit_layout.vector_count : jit_layout.array_count);
 		drop(), push(new_int(r, T_INT));

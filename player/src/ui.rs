@@ -206,12 +206,35 @@ impl Canvas {
         self.fill(p, 12.0, 10.0, 84.0, 28.0, [0.0, 0.0, 0.0, 0.6]);
         self.write(p, &format!("{fps} FPS"), style(20).bold().align(Align::Center), 12.0, 12.0, 84.0, rgb(0x7CFC3A));
     }
+    /// While some of the game's memory is in the swap file: it goes at the drive's speed.
+    /// Where the swap warning's close button is, x, y, width and height, with the game's top at `top`.
+    pub fn swap_close(top: f32) -> (f32, f32, f32, f32) {
+        (924.0, top + 12.0, 26.0, 26.0)
+    }
+    /// The swap warning's bar without its X, at x, y: `SWAP_BAR` wide and high.
+    pub fn swap_bar(&mut self, p: &mut Pass, x: f32, y: f32) {
+        self.fill(p, x, y, SWAP_BAR.0, SWAP_BAR.1, [0.0, 0.0, 0.0, 0.7]);
+        self.write(p, "Memory near full, using swap, it may be very slow", style(18).bold().align(Align::Center), x, y + 4.0, 590.0, rgb(0xFFC83A));
+    }
+    /// Where the bar goes, with the game's top at `top`.
+    pub fn swap_bar_at(top: f32) -> (f32, f32) {
+        (330.0, top + 10.0)
+    }
+    pub fn swap_warning(&mut self, p: &mut Pass, top: f32, hover: bool) {
+        let (bx, by) = Self::swap_bar_at(top);
+        self.swap_bar(p, bx, by);
+        let (x, y, w, h) = Self::swap_close(top);
+        self.fill(p, x, y, w, h, if hover { [1.0, 0.78, 0.23, 0.9] } else { [1.0, 1.0, 1.0, 0.15] });
+        self.write(p, "X", style(18).bold().align(Align::Center), x, y + 2.0, w, if hover { rgb(0x000000) } else { WHITE });
+    }
     pub fn loading(&mut self, p: &mut Pass, title: &str, line: &str) {
         self.fill(p, 0.0, 0.0, WIDTH, HEIGHT, BACK_COLOR);
         self.write(p, title, style(30).bold().align(Align::Center), 140.0, 310.0, 1000.0, WHITE);
         self.write(p, line, style(18).align(Align::Center), 140.0, 358.0, 1000.0, TITLE);
     }
 }
+/// The swap warning's bar, wide and high.
+pub const SWAP_BAR: (f32, f32) = (622.0, 30.0);
 /// Flashpoint's mark of NSFW games.
 fn extreme_badge() -> Texture {
     let data = include_bytes!("../../assets/extreme.png");
@@ -773,6 +796,8 @@ impl Browser {
                         }
                     }
                     Outcome::DeleteSaves => self.overlay = Overlay::DeleteSaves,
+                    // From the options of every game: the launcher's own exit.
+                    Outcome::Exit => self.quit = true,
                     Outcome::Nsfw => {
                         settings.nsfw = !settings.nsfw;
                         settings.save();
@@ -996,8 +1021,8 @@ impl Browser {
         self.draw_grid(c, p);
         self.draw_side(c, p, settings);
         let hints = match self.focus {
-            Focus::Grid if self.entry(self.selected).is_some_and(|e| library::installed(&e.id)) => "A  Play      X  Configure      Y  Search      LB / RB  Page      Right stick  Details      Select  Options",
-            Focus::Grid => "A  Download and play      X  Configure      Y  Search      LB / RB  Page      Right stick  Details      Select  Options",
+            Focus::Grid if self.entry(self.selected).is_some_and(|e| library::installed(&e.id)) => "A  Play      X  Configure      Y  Search      LB / RB  Page      Right stick  Details      Select  Options      B  Exit",
+            Focus::Grid => "A  Download and play      X  Configure      Y  Search      LB / RB  Page      Right stick  Details      Select  Options      B  Exit",
             Focus::Bar(0) if !self.text.is_empty() || self.filter.is_some() => "A  Change      Y  Clear      B  Back to the games",
             Focus::Bar(UPDATE_BOX) => "A  Check for updates      B  Back to the games",
             Focus::Bar(_) => "A  Change      B  Back to the games",
@@ -1008,7 +1033,7 @@ impl Browser {
         };
         let hints = if matches!(self.overlay, Overlay::Choose { .. }) { "A  Choose      Up / Down  Move      LB / RB  Skip      B  Back" } else { hints };
         let hints = if self.focus == Focus::Grid && !self.before.is_empty() {
-            format!("B  Leave this search      {}", hints.replace("      Right stick  Details", ""))
+            format!("B  Leave this search      {}", hints.replace("      Right stick  Details", "").replace("      B  Exit", ""))
         } else {
             hints.to_string()
         };

@@ -251,6 +251,7 @@ U32 import_http_post(wasmModuleInstance *i, U32 url_at, U32 url_bytes, U32 body_
 	curl_easy_setopt(curl, CURLOPT_TIMEOUT, 60L);
 	curl_easy_setopt(curl, CURLOPT_POST, 1L);
 	curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+	platform_kernel_uses(at(body_at), body_bytes);
 	curl_easy_setopt(curl, CURLOPT_POSTFIELDS, (const char *)at(body_at));
 	curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, (long)body_bytes);
 	curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, drop);
@@ -258,6 +259,7 @@ U32 import_http_post(wasmModuleInstance *i, U32 url_at, U32 url_bytes, U32 body_
 	if (r == CURLE_PEER_FAILED_VERIFICATION && fix_clock(url)) r = curl_easy_perform(curl);
 	long status = 0;
 	curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+	platform_kernel_done(at(body_at), body_bytes);
 	curl_slist_free_all(headers);
 	if (r) host_log("http: %s: %s", url, curl_easy_strerror(r));
 	free(url);

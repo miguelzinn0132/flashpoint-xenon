@@ -12,7 +12,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 W2C2=${W2C2:-$HOME/Tools/w2c2}
 WABT=${WABT:-$HOME/Tools/wabt/build}
-XSDK=${XSDK:-$HOME/Git/xsdk}
+XSDK=${XSDK:-$HOME/Git/xsdk-edge}
+XSDK_GCC=${XSDK_GCC:-$HOME/xsdk-edge-gcc}
 V4X=${V4X:-$HOME/Git/vulkan4xenon}
 JOBS=${JOBS:-5}
 P= profile=OFF features=()
@@ -65,7 +66,7 @@ pc)
 	ninja -C build/pc$P -j"$JOBS"
 	;;
 xenon)
-	cmake -S host/xenon -B build/xenon$P -G Ninja -DCMAKE_TOOLCHAIN_FILE="$XSDK/cmake/xsdk.cmake" -DW2C2="$W2C2/w2c2" -DV4X="$V4X" \
+	cmake -S host/xenon -B build/xenon$P -G Ninja -DCMAKE_TOOLCHAIN_FILE="$XSDK/cmake/xsdk.cmake" -DXSDK_TOOLCHAIN="$XSDK_GCC" -DW2C2="$W2C2/w2c2" -DV4X="$V4X" \
 		-DGAME_OPTIMIZE="${GAME_OPTIMIZE:--O2}" -DHEAP_CHECK="${HEAP_CHECK:-OFF}" -DPROFILE=$profile > /dev/null
 	ninja -C build/xenon$P -j"$JOBS"
 	;;

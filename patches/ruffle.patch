@@ -490,10 +490,30 @@ index 43a20e61..0d4f0d1a 100644
          self.capacity.get().is_wide()
      }
 diff --git a/core/common/src/tag_utils.rs b/core/common/src/tag_utils.rs
-index 369c5cc3..1b12750d 100644
+index 369c5cc3..ded843c8 100644
 --- a/core/common/src/tag_utils.rs
 +++ b/core/common/src/tag_utils.rs
-@@ -530,6 +530,12 @@ impl SwfSlice {
+@@ -234,7 +234,18 @@ impl SwfMovieData {
+         loader_url: Option<String>,
+         load_bytes_info: Option<LoadBytesInfo>,
+     ) -> Result<Self, swf::error::Error> {
+-        let compressed_len = swf_data.len();
++        Self::from_reader(swf_data, swf_data.len(), url, loader_url, load_bytes_info)
++    }
++
++    /// The same, reading the SWF as it's unpacked: from a file, only the unpacked movie is in memory, not the file too.
++    /// `compressed_len` is what there is to read.
++    pub fn from_reader<R: std::io::Read>(
++        swf_data: R,
++        compressed_len: usize,
++        url: String,
++        loader_url: Option<String>,
++        load_bytes_info: Option<LoadBytesInfo>,
++    ) -> Result<Self, swf::error::Error> {
+         let swf_buf = swf::read::decompress_swf(swf_data)?;
+         let encoding = swf::SwfStr::encoding_for_version(swf_buf.header.version());
+ 
+@@ -530,6 +541,12 @@ impl SwfSlice {
          self.to_subslice(reader.get_ref())
      }
  
@@ -9187,6 +9207,40 @@ index c4906ade..937e803d 100644
          }
      }
  }
+diff --git a/core/src/avm2/bytearray.rs b/core/src/avm2/bytearray.rs
+index a309ecd8..c45cc3a5 100644
+--- a/core/src/avm2/bytearray.rs
++++ b/core/src/avm2/bytearray.rs
+@@ -287,8 +287,21 @@ impl ByteArrayStorage {
+         self.bytes.shrink_to_fit()
+     }
+ 
++    /// Room for so many bytes: from a few MB on, a quarter more at a time, not twice as much (written a byte at a
++    /// time, Super Mario Bros. Crossover's 40 MB went to 64 MB, past what the Xbox 360 had).
++    #[inline]
++    fn make_room(&mut self, new_len: usize) {
++        const LARGE: usize = 4 << 20;
++        let capacity = self.bytes.capacity();
++        if new_len > capacity && capacity >= LARGE {
++            let to = new_len.max(capacity + capacity / 4);
++            self.bytes.reserve_exact(to - self.bytes.len());
++        }
++    }
++
+     #[inline]
+     pub fn set_length(&mut self, new_len: usize) {
++        self.make_room(new_len);
+         self.bytes.resize(new_len, 0);
+         self.position.set(self.position().min(new_len));
+     }
+@@ -299,6 +312,7 @@ impl ByteArrayStorage {
+ 
+     pub fn set(&mut self, item: usize, value: u8) {
+         if self.len() < (item + 1) {
++            self.make_room(item + 1);
+             self.bytes.resize(item + 1, 0)
+         }
+ 
 diff --git a/core/src/avm2/class.rs b/core/src/avm2/class.rs
 index 438da116..18f55516 100644
 --- a/core/src/avm2/class.rs
@@ -11040,6 +11094,29 @@ index 4c8adc1e..3df4dacc 100644
      // Edge case - during button construction, we fire bubbling events for objects
      // that are in the hierarchy (and have `DisplayObject.stage` return the actual stage),
      // but do not yet have their *parent* object constructed. As a result, we walk through
+diff --git a/core/src/avm2/filters.rs b/core/src/avm2/filters.rs
+index 3f1f0445..92b91336 100644
+--- a/core/src/avm2/filters.rs
++++ b/core/src/avm2/filters.rs
+@@ -351,11 +351,16 @@ fn color_matrix_filter_to_avm2<'gc>(
+         activation.context,
+         filter.matrix.iter().map(|v| Value::from(*v)).collect(),
+     );
+-    activation
++    // Its constructor only keeps a copy of the array, which is new already: games read `filters` over and over
++    // (Bloons TD 5, some 6 times for each of thousands of clips as it draws a track), and each copy waits for the
++    // collector.
++    let object = activation
+         .avm2()
+         .classes()
+         .colormatrixfilter
+-        .construct(activation, &[matrix.into()])
++        .allocate_uninitialized(activation)?;
++    object.set_slot_no_coerce(color_matrix_filter_slots::_MATRIX, matrix.into(), activation.gc());
++    Ok(object.into())
+ }
+ 
+ fn avm2_to_convolution_filter<'gc>(
 diff --git a/core/src/avm2/function.rs b/core/src/avm2/function.rs
 index 674ba8a7..193f5e66 100644
 --- a/core/src/avm2/function.rs
@@ -11390,6 +11467,45 @@ index 5494ee08..4c4e287a 100644
  mod vector_double;
  mod vector_int;
  mod vector_object;
+diff --git a/core/src/avm2/globals/flash/display/bitmap_data.rs b/core/src/avm2/globals/flash/display/bitmap_data.rs
+index f3b77983..6b4d5e54 100644
+--- a/core/src/avm2/globals/flash/display/bitmap_data.rs
++++ b/core/src/avm2/globals/flash/display/bitmap_data.rs
+@@ -1354,6 +1354,8 @@ pub fn palette_map<'gc>(
+             dest_point,
+             (red_array, green_array, blue_array, alpha_array),
+         );
++        // Written on the CPU only: a large picture's pixels go again, as after a copy.
++        crate::bitmap::operations::shed_after_cpu_write(activation.context, bitmap_data);
+     }
+ 
+     Ok(Value::Undefined)
+diff --git a/core/src/avm2/globals/flash/display/graphics.rs b/core/src/avm2/globals/flash/display/graphics.rs
+index eb75547b..65b5f59a 100644
+--- a/core/src/avm2/globals/flash/display/graphics.rs
++++ b/core/src/avm2/globals/flash/display/graphics.rs
+@@ -1157,8 +1157,8 @@ impl TriangleData {
+             .as_vector_storage()
+             .expect("vertices is not a Vector");
+ 
+-        let vertex_pairs = vertex_storage
+-            .storage()
++        let vertex_values = vertex_storage.storage();
++        let vertex_pairs = vertex_values
+             .as_chunks_exact::<2>()
+             .ok_or_else(|| make_error_2004(activation, Error2004Type::ArgumentError))?;
+ 
+@@ -1171,8 +1171,8 @@ impl TriangleData {
+                 .as_vector_storage()
+                 .expect("indices is not a Vector");
+ 
+-            let index_triples = indices_storage
+-                .storage()
++            let index_values = indices_storage.storage();
++            let index_triples = index_values
+                 .as_chunks_exact::<3>()
+                 .ok_or_else(|| make_error_2004(activation, Error2004Type::ArgumentError))?;
+ 
 diff --git a/core/src/avm2/globals/flash/display/interactive_object.rs b/core/src/avm2/globals/flash/display/interactive_object.rs
 index 4494390d..ec4258e6 100644
 --- a/core/src/avm2/globals/flash/display/interactive_object.rs
@@ -11403,6 +11519,20 @@ index 4494390d..ec4258e6 100644
      } else {
          Ok(Value::Undefined)
      }
+diff --git a/core/src/avm2/globals/flash/display/shader_job.rs b/core/src/avm2/globals/flash/display/shader_job.rs
+index 1021ec65..ce104f2a 100644
+--- a/core/src/avm2/globals/flash/display/shader_job.rs
++++ b/core/src/avm2/globals/flash/display/shader_job.rs
+@@ -185,7 +185,8 @@ pub fn get_shader_args<'gc>(
+                                 input_channels,
+                             )?
+                         } else if let Some(vector) = input.as_vector_storage() {
+-                            let values: &[Value<'gc>] = vector.storage().as_ref();
++                            let values = vector.storage();
++                            let values: &[Value<'gc>] = values.as_ref();
+ 
+                             make_float_texture(
+                                 activation,
 diff --git a/core/src/avm2/globals/flash/events/mouse_event.rs b/core/src/avm2/globals/flash/events/mouse_event.rs
 index 69dbbe1f..2e679468 100644
 --- a/core/src/avm2/globals/flash/events/mouse_event.rs
@@ -11554,18 +11684,19 @@ index de30980a..a2d29319 100644
                          Ok(round_to_even(value.coerce_to_number(activation)?).into())
                      })
 diff --git a/core/src/avm2/globals/flash/utils.as b/core/src/avm2/globals/flash/utils.as
-index 567edd75..d2700233 100644
+index 567edd75..e0927948 100644
 --- a/core/src/avm2/globals/flash/utils.as
 +++ b/core/src/avm2/globals/flash/utils.as
-@@ -14,8 +14,33 @@ package flash.utils {
+@@ -14,8 +14,34 @@ package flash.utils {
              throw new TypeError("Error #1010: A term is undefined and has no properties.", 1010);
          }
  
 -        return avmplus.describeType(value, avmplus.FLASH10_FLAGS);
 +        // Built from scratch, a description takes two whole trees of objects first (describeTypeJSON), all for the
 +        // collector: games that copy objects by it, as Bloons TD 5's ObjectHelper.clone does thousands of times as
-+        // it starts, filled the console's memory within one frame. So a class's is built once, and each call has a
-+        // copy of it, which is as new as ever.
++        // it starts, filled the console's memory within one frame. So a class's is built once, and each call has that
++        // one itself: a copy each time was still some 50 MB of Bloons TD 5's tracks page, all within one click. A game
++        // that changed what it was given would change it for the next call too; games only read it.
 +        var cache:Dictionary = null;
 +        var key:* = null;
 +        if (value is Class) {
@@ -11585,7 +11716,7 @@ index 567edd75..d2700233 100644
 +        if (!(key in cache)) {
 +            cache[key] = avmplus.describeType(value, avmplus.FLASH10_FLAGS);
 +        }
-+        return XML(cache[key]).copy();
++        return XML(cache[key]);
      }
 +    internal const describedClasses:Dictionary = new Dictionary();
 +    internal const describedInstances:Dictionary = new Dictionary();
@@ -11712,7 +11843,7 @@ index 7fc08818..5274dee1 100644
      }
 diff --git a/core/src/avm2/jit.rs b/core/src/avm2/jit.rs
 new file mode 100644
-index 00000000..0c487594
+index 00000000..0edeff7b
 --- /dev/null
 +++ b/core/src/avm2/jit.rs
 @@ -0,0 +1,2816 @@
@@ -13794,9 +13925,9 @@ index 00000000..0c487594
 +            if last {
 +                break;
 +            }
-+            // None takes another number of values than the others.
++            // None takes another number of values than the others. Leaving here goes on after the op: it's been done.
 +            ends.push(self.ops.len());
-+            self.emit(To::Jump, [0; 3], resume, self.after(op, height));
++            self.emit(To::Jump, [0; 3], resume + 1, self.after(op, height));
 +            self.ops[start.0][3] = self.ops.len() as u32;
 +        }
 +        if !all {
@@ -14956,7 +15087,7 @@ index 8838dc11..5ba0b0bb 100644
              let index = index.as_usize();
              return self.0.storage.borrow().get(index).is_some();
 diff --git a/core/src/avm2/object/class_object.rs b/core/src/avm2/object/class_object.rs
-index a9ed61c7..4ef6a91c 100644
+index a9ed61c7..c33dbf91 100644
 --- a/core/src/avm2/object/class_object.rs
 +++ b/core/src/avm2/object/class_object.rs
 @@ -84,6 +84,13 @@ pub struct ClassObjectData<'gc> {
@@ -14992,6 +15123,19 @@ index a9ed61c7..4ef6a91c 100644
 +
      pub fn instance_vtable(self) -> VTable<'gc> {
          self.0.instance_vtable.get()
+     }
+@@ -779,6 +799,12 @@ impl<'gc> ClassObject<'gc> {
+         self.0.superclass_object
+     }
+ 
++    /// A new instance whose constructor hasn't run: for a final class whose constructor only sets slots, which the
++    /// caller then sets itself.
++    pub fn allocate_uninitialized(self, activation: &mut Activation<'_, 'gc>) -> Result<Object<'gc>, Error<'gc>> {
++        (self.instance_allocator())(self, activation)
++    }
++
+     fn instance_allocator(self) -> AllocatorFn {
+         self.inner_class_definition().instance_allocator().0
      }
 diff --git a/core/src/avm2/object/dispatch_object.rs b/core/src/avm2/object/dispatch_object.rs
 index 3cb0afa7..1ff4fcc6 100644
@@ -16649,7 +16793,7 @@ index 7c137dfd..b936dcdc 100644
              Value::Integer(i) => {
                  state.write_u8(4);
 diff --git a/core/src/avm2/vector.rs b/core/src/avm2/vector.rs
-index 5293618d..5511ebb4 100644
+index 5293618d..2eb86fe3 100644
 --- a/core/src/avm2/vector.rs
 +++ b/core/src/avm2/vector.rs
 @@ -4,6 +4,7 @@ use crate::avm2::Error;
@@ -16671,10 +16815,28 @@ index 5293618d..5511ebb4 100644
      /// Whether or not the array length is fixed.
      is_fixed: bool,
  
-@@ -39,12 +44,51 @@ pub struct VectorStorage<'gc> {
+@@ -37,19 +42,132 @@ pub struct VectorStorage<'gc> {
+     /// not coerce are replaced with the default value for the given value
+     /// type.
      value_type: Option<Class<'gc>>,
++
++    /// A long vector of int or uint keeps its values here, as plain numbers, a quarter of the room of `storage`'s and
++    /// nothing for the collector to look through; `storage` is then empty, so the recompiler's code leaves the values
++    /// to this (Super Mario Bros. Crossover's `new Vector.<int>(8388608)` took 128 MB, beyond what the Xbox 360 has).
++    #[collect(require_static)]
++    packed: Packed,
  }
  
++#[derive(Clone, Debug)]
++enum Packed {
++    No,
++    Int(Vec<i32>),
++    Uint(Vec<u32>),
++}
++
++/// From this length on, a vector of int or uint is packed.
++const PACK_FROM: usize = 1 << 16;
++
 +/// From this length on, `shift` and `unshift` leave the other values where they are.
 +const LONG: usize = 32;
 +
@@ -16688,10 +16850,64 @@ index 5293618d..5511ebb4 100644
 +            before: 0,
 +            is_fixed: false,
 +            value_type: None,
++            packed: Packed::No,
 +        }
 +    }
 +
-+    /// The address of the first value, and how many there are.
++    /// Packs the values, if this is a long vector of int or uint and they all fit.
++    fn pack(&mut self) {
++        if !matches!(self.packed, Packed::No) || self.values().len() < PACK_FROM {
++            return;
++        }
++        let Some(class) = self.value_type else { return };
++        let packed = if class.is_builtin_int() {
++            let ints: Option<Vec<i32>> = self
++                .values()
++                .iter()
++                .map(|v| match v {
++                    Value::Integer(i) => Some(*i),
++                    _ => None,
++                })
++                .collect();
++            ints.map(Packed::Int)
++        } else if class.is_builtin_uint() {
++            let uints: Option<Vec<u32>> = self.values().iter().map(|v| as_uint(*v)).collect();
++            uints.map(Packed::Uint)
++        } else {
++            None
++        };
++        if let Some(packed) = packed {
++            self.packed = packed;
++            self.storage = Vec::new();
++            self.before = 0;
++        }
++    }
++
++    /// Back to values, for what's only done with them.
++    fn unpack(&mut self) {
++        let values = match std::mem::replace(&mut self.packed, Packed::No) {
++            Packed::No => return,
++            Packed::Int(ints) => ints.into_iter().map(Value::Integer).collect(),
++            Packed::Uint(uints) => uints.into_iter().map(Value::from).collect(),
++        };
++        self.storage = values;
++        self.before = 0;
++    }
++
++    /// Stores a value in a packed vector's place, false if it doesn't fit there plainly.
++    fn put_packed(&mut self, pos: usize, value: Value<'gc>) -> bool {
++        match (&mut self.packed, value) {
++            (Packed::Int(ints), Value::Integer(i)) if pos < ints.len() => ints[pos] = i,
++            (Packed::Uint(uints), value) if pos < uints.len() => match as_uint(value) {
++                Some(u) => uints[pos] = u,
++                None => return false,
++            },
++            _ => return false,
++        }
++        true
++    }
++
++    /// The address of the first value, and how many there are: none while packed.
 +    pub fn values_as_stored(&self) -> (usize, usize) {
 +        (self.storage.as_ptr() as usize, self.storage.len())
 +    }
@@ -16707,6 +16923,7 @@ index 5293618d..5511ebb4 100644
 +
 +    /// All of `storage`, with nothing before the first value.
 +    fn whole(&mut self) -> &mut Vec<Value<'gc>> {
++        self.unpack();
 +        if self.before != 0 {
 +            self.storage.drain(..self.before);
 +            self.before = 0;
@@ -16722,84 +16939,163 @@ index 5293618d..5511ebb4 100644
 +            before: 0,
              is_fixed,
              value_type,
++            packed: Packed::No,
          };
-@@ -72,6 +116,7 @@ impl<'gc> VectorStorage<'gc> {
+ 
+-        self_vec.storage.resize(length, self_vec.default());
++        if !self_vec.pack_to(length) {
++            self_vec.storage.resize(length, self_vec.default());
++        }
+ 
+         self_vec
+     }
+@@ -70,11 +188,45 @@ impl<'gc> VectorStorage<'gc> {
+         is_fixed: bool,
+         value_type: Option<Class<'gc>>,
      ) -> Self {
-         VectorStorage {
+-        VectorStorage {
++        let mut vector = VectorStorage {
              storage,
 +            before: 0,
              is_fixed,
              value_type,
++            packed: Packed::No,
++        };
++        vector.pack();
++        vector
++    }
++
++    /// Makes a packed vector of this length, of the default, if it's long and of int or uint: an empty one as
++    /// `new` makes, or one packed already. Whether it is now.
++    fn pack_to(&mut self, length: usize) -> bool {
++        match &mut self.packed {
++            Packed::Int(ints) => {
++                ints.resize(length, 0);
++                return true;
++            }
++            Packed::Uint(uints) => {
++                uints.resize(length, 0);
++                return true;
++            }
++            Packed::No => {}
          }
-@@ -86,11 +131,11 @@ impl<'gc> VectorStorage<'gc> {
++        if length < PACK_FROM || self.values().len() > 0 {
++            return false;
++        }
++        let Some(class) = self.value_type else { return false };
++        self.packed = if class.is_builtin_int() {
++            Packed::Int(vec![0; length])
++        } else if class.is_builtin_uint() {
++            Packed::Uint(vec![0; length])
++        } else {
++            return false;
++        };
++        self.storage = Vec::new();
++        self.before = 0;
++        true
+     }
+ 
+     pub fn is_fixed(&self) -> bool {
+@@ -86,11 +238,19 @@ impl<'gc> VectorStorage<'gc> {
      }
  
      pub fn length(&self) -> usize {
 -        self.storage.len()
-+        self.values().len()
++        match &self.packed {
++            Packed::No => self.values().len(),
++            Packed::Int(ints) => ints.len(),
++            Packed::Uint(uints) => uints.len(),
++        }
      }
  
      pub fn reserve_exact(&mut self, length: usize) {
 -        self.storage.reserve_exact(length);
-+        self.whole().reserve_exact(length);
++        match &mut self.packed {
++            Packed::No => self.whole().reserve_exact(length),
++            Packed::Int(ints) => ints.reserve_exact(length),
++            Packed::Uint(uints) => uints.reserve_exact(length),
++        }
      }
  
      pub fn resize(
-@@ -99,7 +144,8 @@ impl<'gc> VectorStorage<'gc> {
+@@ -99,7 +259,12 @@ impl<'gc> VectorStorage<'gc> {
          activation: &mut Activation<'_, 'gc>,
      ) -> Result<(), Error<'gc>> {
          self.check_fixed(activation)?;
 -        self.storage.resize(new_length, self.default());
++        if self.pack_to(new_length) {
++            return Ok(());
++        }
 +        let default = self.default();
 +        self.whole().resize(new_length, default);
++        self.pack();
  
          Ok(())
      }
-@@ -130,7 +176,7 @@ impl<'gc> VectorStorage<'gc> {
+@@ -130,7 +295,7 @@ impl<'gc> VectorStorage<'gc> {
  
      /// Check if a vector index is in bounds.
      pub fn is_in_range(&self, pos: usize) -> bool {
 -        pos < self.storage.len()
-+        pos < self.values().len()
++        pos < self.length()
      }
  
      /// Change an arbitrary i32 into a positive parameter index.
-@@ -140,9 +186,9 @@ impl<'gc> VectorStorage<'gc> {
+@@ -140,9 +305,9 @@ impl<'gc> VectorStorage<'gc> {
      /// array are clamped to zero.
      pub fn clamp_parameter_index(&self, pos: i32) -> usize {
          if pos < 0 {
 -            max(pos + self.storage.len() as i32, 0) as usize
-+            max(pos + self.values().len() as i32, 0) as usize
++            max(pos + self.length() as i32, 0) as usize
          } else {
 -            min(pos as usize, self.storage.len())
-+            min(pos as usize, self.values().len())
++            min(pos as usize, self.length())
          }
      }
  
-@@ -161,7 +207,7 @@ impl<'gc> VectorStorage<'gc> {
+@@ -161,7 +326,11 @@ impl<'gc> VectorStorage<'gc> {
  
      /// Retrieve a value from the vector or `None` for out-of-bounds.
      pub fn get_optional(&self, index: usize) -> Option<Value<'gc>> {
 -        self.storage.get(index).cloned()
-+        self.values().get(index).cloned()
++        match &self.packed {
++            Packed::No => self.values().get(index).cloned(),
++            Packed::Int(ints) => ints.get(index).map(|i| Value::Integer(*i)),
++            Packed::Uint(uints) => uints.get(index).map(|u| Value::from(*u)),
++        }
      }
  
      /// Store a value into the vector.
-@@ -180,10 +226,11 @@ impl<'gc> VectorStorage<'gc> {
+@@ -180,10 +349,26 @@ impl<'gc> VectorStorage<'gc> {
          activation: &mut Activation<'_, 'gc>,
      ) -> Result<(), Error<'gc>> {
          if !self.is_fixed && pos == self.length() {
 -            self.storage.resize(pos + 1, self.default());
-+            let default = self.default();
-+            self.whole().resize(pos + 1, default);
++            if !self.pack_to(pos + 1) {
++                let default = self.default();
++                self.whole().resize(pos + 1, default);
++                if pos + 1 == PACK_FROM {
++                    self.pack();
++                }
++            }
          }
  
 -        if let Some(v) = self.storage.get_mut(pos) {
++        if !matches!(self.packed, Packed::No) {
++            if pos >= self.length() {
++                return Err(make_error_1125(activation, pos as f64, self.length()));
++            }
++            if self.put_packed(pos, value) {
++                return Ok(());
++            }
++            self.unpack();
++        }
++
 +        if let Some(v) = self.values_mut().get_mut(pos) {
              *v = value;
              Ok(())
          } else {
-@@ -191,6 +238,23 @@ impl<'gc> VectorStorage<'gc> {
+@@ -191,6 +376,26 @@ impl<'gc> VectorStorage<'gc> {
          }
      }
  
@@ -16813,6 +17109,9 @@ index 5293618d..5511ebb4 100644
 +            (None, value) => !matches!(value, Value::Undefined | Value::Null),
 +            _ => false,
 +        };
++        if !matches!(self.packed, Packed::No) {
++            return is_right && self.put_packed(pos, value);
++        }
 +        if is_right && let Some(place) = self.values_mut().get_mut(pos) {
 +            *place = value;
 +            return true;
@@ -16823,19 +17122,48 @@ index 5293618d..5511ebb4 100644
      /// Push a value to the end of the vector.
      ///
      /// This function returns an error if the vector is fixed.
-@@ -216,7 +280,8 @@ impl<'gc> VectorStorage<'gc> {
+@@ -205,7 +410,20 @@ impl<'gc> VectorStorage<'gc> {
+         activation: &mut Activation<'_, 'gc>,
+     ) -> Result<(), Error<'gc>> {
+         self.check_fixed(activation)?;
+-        self.storage.push(value);
++        match (&mut self.packed, value) {
++            (Packed::No, _) => {
++                self.storage.push(value);
++                if self.values().len() == PACK_FROM {
++                    self.pack();
++                }
++            }
++            (Packed::Int(ints), Value::Integer(i)) => ints.push(i),
++            (Packed::Uint(uints), value) if let Some(u) = as_uint(value) => uints.push(u),
++            _ => {
++                self.unpack();
++                self.storage.push(value);
++            }
++        }
+ 
+         Ok(())
+     }
+@@ -216,7 +434,13 @@ impl<'gc> VectorStorage<'gc> {
      pub fn pop(&mut self, activation: &mut Activation<'_, 'gc>) -> Result<Value<'gc>, Error<'gc>> {
          self.check_fixed(activation)?;
  
 -        if let Some(v) = self.storage.pop() {
++        match &mut self.packed {
++            Packed::No => {}
++            Packed::Int(ints) => return Ok(Value::Integer(ints.pop().unwrap_or(0))),
++            Packed::Uint(uints) => return Ok(Value::from(uints.pop().unwrap_or(0))),
++        }
 +        if let Some(v) = self.values().last().copied() {
 +            self.storage.pop();
              Ok(v)
          } else if let Some(value_type) = self.value_type() {
              if value_type.is_builtin_numeric() {
-@@ -244,7 +309,17 @@ impl<'gc> VectorStorage<'gc> {
+@@ -243,8 +467,19 @@ impl<'gc> VectorStorage<'gc> {
+         activation: &mut Activation<'_, 'gc>,
      ) -> Result<(), Error<'gc>> {
          self.check_fixed(activation)?;
++        self.unpack();
  
 -        self.storage.insert(0, value);
 +        if self.before == 0 {
@@ -16852,9 +17180,11 @@ index 5293618d..5511ebb4 100644
  
          Ok(())
      }
-@@ -258,8 +333,15 @@ impl<'gc> VectorStorage<'gc> {
+@@ -257,9 +492,17 @@ impl<'gc> VectorStorage<'gc> {
+         activation: &mut Activation<'_, 'gc>,
      ) -> Result<Value<'gc>, Error<'gc>> {
          self.check_fixed(activation)?;
++        self.unpack();
  
 -        if !self.storage.is_empty() {
 -            Ok(self.storage.remove(0))
@@ -16870,9 +17200,11 @@ index 5293618d..5511ebb4 100644
          } else if let Some(value_type) = self.value_type() {
              if value_type.is_builtin_numeric() {
                  Ok(Value::Integer(0))
-@@ -291,10 +373,10 @@ impl<'gc> VectorStorage<'gc> {
+@@ -290,11 +533,12 @@ impl<'gc> VectorStorage<'gc> {
+     ) -> Result<(), Error<'gc>> {
          self.check_fixed(activation)?;
  
++        self.unpack();
          let position = self.clamp_parameter_index(position);
 -        if position >= self.storage.len() {
 +        if position >= self.values().len() {
@@ -16883,8 +17215,11 @@ index 5293618d..5511ebb4 100644
          }
  
          Ok(())
-@@ -316,21 +398,21 @@ impl<'gc> VectorStorage<'gc> {
+@@ -314,23 +558,28 @@ impl<'gc> VectorStorage<'gc> {
+         activation: &mut Activation<'_, 'gc>,
+     ) -> Result<Value<'gc>, Error<'gc>> {
          self.check_fixed(activation)?;
++        self.unpack();
  
          let position = if position < 0 {
 -            max(position + self.storage.len() as i32, 0) as usize
@@ -16905,47 +17240,74 @@ index 5293618d..5511ebb4 100644
      /// Reverse the vector's storage.
      pub fn reverse(&mut self) {
 -        self.storage.reverse();
-+        self.whole().reverse();
++        match &mut self.packed {
++            Packed::No => self.whole().reverse(),
++            Packed::Int(ints) => ints.reverse(),
++            Packed::Uint(uints) => uints.reverse(),
++        }
      }
  
      /// Iterate over vector values.
-@@ -338,7 +420,7 @@ impl<'gc> VectorStorage<'gc> {
+@@ -338,14 +587,17 @@ impl<'gc> VectorStorage<'gc> {
          &'a self,
      ) -> impl DoubleEndedIterator<Item = Value<'gc>> + ExactSizeIterator<Item = Value<'gc>> + 'a
      {
 -        self.storage.iter().cloned()
-+        self.values().iter().cloned()
++        (0..self.length()).map(move |i| self.get_optional(i).unwrap_or(Value::Undefined))
      }
  
      /// Replace this vector's storage with new values.
-@@ -346,6 +428,7 @@ impl<'gc> VectorStorage<'gc> {
+     ///
      /// See also [`Self::replace_storage_with_iter`] to avoid unnecessarily collecting to a Vec.
      pub fn replace_storage(&mut self, new_storage: Vec<Value<'gc>>) {
++        self.packed = Packed::No;
          self.storage = new_storage;
 +        self.before = 0;
++        self.pack();
      }
  
      /// Replace the contents of the vector's storage with the contents of an iterator, reusing the existing allocation if possible.
-@@ -354,6 +437,7 @@ impl<'gc> VectorStorage<'gc> {
+@@ -353,8 +605,11 @@ impl<'gc> VectorStorage<'gc> {
+     where
          I: IntoIterator<Item = Value<'gc>>,
      {
++        self.packed = Packed::No;
          self.storage.clear();
 +        self.before = 0;
          self.storage.extend(iter);
++        self.pack();
      }
  
-@@ -366,10 +450,10 @@ impl<'gc> VectorStorage<'gc> {
+     pub fn splice<R>(
+@@ -366,10 +621,27 @@ impl<'gc> VectorStorage<'gc> {
          R: Clone + SliceIndex<[Value<'gc>], Output = [Value<'gc>]> + RangeBounds<usize>,
      {
          // NOTE: no fixed check here for bug compatibility
 -        Ok(self.storage.splice(range, replace_with).collect())
 +        Ok(self.whole().splice(range, replace_with).collect())
++    }
++
++}
++
++impl<'gc> VectorStorage<'gc> {
++    /// The values, made for the look if they're packed.
++    pub fn storage(&self) -> std::borrow::Cow<'_, [Value<'gc>]> {
++        match &self.packed {
++            Packed::No => std::borrow::Cow::Borrowed(self.values()),
++            _ => std::borrow::Cow::Owned(self.iter().collect()),
++        }
      }
++}
  
 -    pub fn storage(&self) -> &Vec<Value<'gc>> {
 -        &self.storage
-+    pub fn storage(&self) -> &[Value<'gc>] {
-+        self.values()
++/// A uint vector's value as it's stored, if it is one.
++fn as_uint(value: Value<'_>) -> Option<u32> {
++    match value {
++        Value::Integer(i) => u32::try_from(i).ok(),
++        // `Value::from(u32)` makes the ones beyond i32 numbers.
++        Value::Number(n) if let n = n.get() && n > i32::MAX as f64 && n <= u32::MAX as f64 && n == (n as u32) as f64 => Some(n as u32),
++        _ => None,
      }
  }
 diff --git a/core/src/avm2/verify.rs b/core/src/avm2/verify.rs
@@ -17144,10 +17506,23 @@ index 64e42c5d..4d100f04 100644
  
      pub fn public_properties(self) -> impl Iterator<Item = (AvmString<'gc>, Property)> {
 diff --git a/core/src/backend/navigator.rs b/core/src/backend/navigator.rs
-index b02a3cdb..e88f21c7 100644
+index b02a3cdb..748d837b 100644
 --- a/core/src/backend/navigator.rs
 +++ b/core/src/backend/navigator.rs
-@@ -352,10 +352,10 @@ pub trait NavigatorBackend: Any {
+@@ -247,6 +247,12 @@ pub trait SuccessResponse {
+     /// An error may be returned if the source reported corrupted or invalid
+     /// length information.
+     fn expected_length(&self) -> Result<Option<u64>, Error>;
++
++    /// The body as a file to read and its length, where it's one, for the root movie: unpacked as it's read, it isn't
++    /// in memory at once with the movie. None where it isn't one; then `body` is the body still.
++    fn take_file(&mut self) -> Option<(Box<dyn Read>, u64)> {
++        None
++    }
+ }
+ 
+ /// A response to a non-successful fetch request.
+@@ -352,10 +358,10 @@ pub trait NavigatorBackend: Any {
      );
  }
  
@@ -17160,7 +17535,7 @@ index b02a3cdb..e88f21c7 100644
  impl NullExecutor {
      pub fn new() -> Self {
          Self(futures::executor::LocalPool::new())
-@@ -376,10 +376,10 @@ impl Default for NullExecutor {
+@@ -376,10 +382,10 @@ impl Default for NullExecutor {
      }
  }
  
@@ -17173,7 +17548,7 @@ index b02a3cdb..e88f21c7 100644
  impl NullSpawner {
      pub fn spawn_local(&self, future: OwnedFuture<(), Error>) {
          use futures::task::LocalSpawnExt;
-@@ -391,10 +391,10 @@ impl NullSpawner {
+@@ -391,10 +397,10 @@ impl NullSpawner {
      }
  }
  
@@ -17186,7 +17561,7 @@ index b02a3cdb..e88f21c7 100644
  impl NullExecutor {
      pub fn new() -> Self {
          Self
-@@ -407,10 +407,10 @@ impl NullExecutor {
+@@ -407,10 +413,10 @@ impl NullExecutor {
      pub fn run(&mut self) {}
  }
  
@@ -17200,7 +17575,7 @@ index b02a3cdb..e88f21c7 100644
      pub fn spawn_local(&self, future: OwnedFuture<(), Error>) {
          wasm_bindgen_futures::spawn_local(async move {
 diff --git a/core/src/bitmap/bitmap_data.rs b/core/src/bitmap/bitmap_data.rs
-index 851671aa..34169f9d 100644
+index 851671aa..0874d25a 100644
 --- a/core/src/bitmap/bitmap_data.rs
 +++ b/core/src/bitmap/bitmap_data.rs
 @@ -45,7 +45,9 @@ impl LehmerRng {
@@ -17246,7 +17621,7 @@ index 851671aa..34169f9d 100644
      pub fn read_area(
          &self,
          read_area: PixelRegion,
-@@ -367,9 +387,13 @@ impl<'gc> BitmapData<'gc> {
+@@ -367,9 +387,18 @@ impl<'gc> BitmapData<'gc> {
  #[collect(no_drop)]
  pub struct BitmapRawData<'gc> {
      /// The pixels in the bitmap, stored as a array of pre-multiplied ARGB colour values
@@ -17257,26 +17632,35 @@ index 851671aa..34169f9d 100644
 +    /// Whether the pixels were asked back after a `shed`: they stay from then on.
 +    keep_pixels: bool,
 +
++    /// For a large picture, the frame its pixels last came back in, and the time before, each plus one; 0 if they
++    /// never did. Large ones aren't kept for good: see `can_shed`.
++    brought_back: u32,
++    brought_back_before: u32,
++
      width: u32,
      height: u32,
      transparency: bool,
-@@ -477,6 +501,7 @@ mod wrapper {
+@@ -477,6 +506,9 @@ mod wrapper {
                  mc,
                  BitmapRawData {
                      pixels: Vec::new(),
 +                    keep_pixels: false,
++                    brought_back: 0,
++                    brought_back_before: 0,
                      width: 0,
                      height: 0,
                      transparency: false,
-@@ -500,6 +525,7 @@ mod wrapper {
+@@ -500,6 +532,9 @@ mod wrapper {
              let data = self.sync(renderer).borrow();
              BitmapRawData {
                  pixels: data.pixels.clone(),
 +                keep_pixels: false,
++            brought_back: 0,
++            brought_back_before: 0,
                  width: data.width,
                  height: data.height,
                  transparency: data.transparency,
-@@ -526,6 +552,7 @@ mod wrapper {
+@@ -526,6 +561,7 @@ mod wrapper {
                  .borrow_mut();
              match std::mem::replace(&mut write.dirty_state, DirtyState::Clean) {
                  DirtyState::GpuModified(sync_handle, bounds) => {
@@ -17284,7 +17668,7 @@ index 851671aa..34169f9d 100644
                      renderer
                          .resolve_sync_handle(
                              sync_handle,
-@@ -566,6 +593,16 @@ mod wrapper {
+@@ -566,6 +602,16 @@ mod wrapper {
          pub fn overwrite_cpu_pixels_from_gpu(
              &self,
              mc: &Mutation<'gc>,
@@ -17301,31 +17685,65 @@ index 851671aa..34169f9d 100644
          ) -> (GcRefLock<'gc, BitmapRawData<'gc>>, Option<PixelRegion>) {
              let mut write = self.0.borrow_mut(mc);
              let dirty_rect = match write.dirty_state {
-@@ -736,6 +773,7 @@ impl<'gc> BitmapRawData<'gc> {
+@@ -729,6 +775,19 @@ impl std::fmt::Debug for BitmapRawData<'_> {
+     }
+ }
+ 
++/// Pictures of at least this many pixels don't keep their pixels for good once they come back (`can_shed`).
++const LARGE: usize = 1 << 20;
++/// How many frames apart a large picture's pixels came back twice for it to keep them, for ten times as long.
++const LATELY: u32 = 30;
++static FRAME: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
++fn frame_now() -> u32 {
++    FRAME.load(std::sync::atomic::Ordering::Relaxed)
++}
++/// Counts the player's frames, for `can_shed`.
++pub fn next_frame() {
++    FRAME.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++}
++
+ impl<'gc> BitmapRawData<'gc> {
+     pub fn new(width: u32, height: u32, transparency: bool, fill_color: u32) -> Self {
+         Self {
+@@ -736,6 +795,9 @@ impl<'gc> BitmapRawData<'gc> {
                  Color::bgra_u32(fill_color).to_premultiplied_alpha(transparency);
                  width as usize * height as usize
              ],
 +            keep_pixels: false,
++            brought_back: 0,
++            brought_back_before: 0,
              width,
              height,
              transparency,
-@@ -757,6 +795,7 @@ impl<'gc> BitmapRawData<'gc> {
+@@ -757,6 +819,9 @@ impl<'gc> BitmapRawData<'gc> {
      ) -> Self {
          Self {
              pixels,
 +            keep_pixels: false,
++            brought_back: 0,
++            brought_back_before: 0,
              width,
              height,
              transparency,
-@@ -774,6 +813,30 @@ impl<'gc> BitmapRawData<'gc> {
+@@ -774,6 +839,45 @@ impl<'gc> BitmapRawData<'gc> {
          self.disposed
      }
  
 +    /// Whether the CPU's pixels should go once the GPU has drawn: games lay out whole levels in pictures, or draw each
 +    /// frame of each animation into one (Zombotron, some 3,000), that no script reads, and memory for both doesn't fit
 +    /// where there's little. A picture read once keeps them from then on.
++    ///
++    /// A large picture's come back each time a script asks, but not for good: Boxhead: The Zombie Wars writes into its
++    /// map, three pictures of 1440x2856 or 2880x2856 as a level starts, once on the CPU, and keeping 16 or 33 MB of
++    /// each for that left the console none. One that came back lately keeps them, so a game that writes on the CPU
++    /// each frame doesn't wait for the GPU's each time.
 +    pub fn can_shed(&self) -> bool {
-+        !self.keep_pixels && self.width != 0 && self.height != 0
++        // Twice, a little apart, and the last time not long ago.
++        let now = frame_now().wrapping_add(1);
++        let lately = self.brought_back_before != 0
++            && self.brought_back.wrapping_sub(self.brought_back_before) < LATELY
++            && now.wrapping_sub(self.brought_back) < 10 * LATELY;
++        !self.keep_pixels && !lately && self.width != 0 && self.height != 0
 +    }
 +
 +    /// Drops the CPU's pixels. All of them have to be GPU dirty, for a sync to bring them back.
@@ -17341,14 +17759,19 @@ index 851671aa..34169f9d 100644
 +        let size = self.width as usize * self.height as usize;
 +        if self.pixels.len() < size {
 +            self.pixels = vec![Color::default(); size];
-+            self.keep_pixels = true;
++            if size >= LARGE {
++                self.brought_back_before = self.brought_back;
++                self.brought_back = frame_now().wrapping_add(1).max(1);
++            } else {
++                self.keep_pixels = true;
++            }
 +        }
 +    }
 +
      pub fn dispose(&mut self) {
          self.width = 0;
          self.height = 0;
-@@ -977,26 +1040,19 @@ fn copy_pixels_to_bitmapdata(
+@@ -977,26 +1081,19 @@ fn copy_pixels_to_bitmapdata(
  ) {
      let buffer_width_pixels = buffer_width / 4;
  
@@ -17389,7 +17812,7 @@ index 851671aa..34169f9d 100644
      }
  }
 diff --git a/core/src/bitmap/operations.rs b/core/src/bitmap/operations.rs
-index 206ed5b4..565ef2ef 100644
+index 206ed5b4..a5420296 100644
 --- a/core/src/bitmap/operations.rs
 +++ b/core/src/bitmap/operations.rs
 @@ -26,6 +26,9 @@ use std::cell::{Ref, RefMut};
@@ -17498,7 +17921,7 @@ index 206ed5b4..565ef2ef 100644
 +/// read it the CPU's pixels go, as after a draw (`can_shed`): Bloons TD 5 copies each frame of each animation it shows
 +/// into a picture of its own as a level starts, some 1,000 of them in one frame, whose pixels nothing reads again, and
 +/// that with them didn't fit. The GPU's come back if a script asks, once: a picture read keeps its pixels from then.
-+fn shed_after_cpu_write<'gc>(context: &mut UpdateContext<'gc>, target: BitmapData<'gc>) {
++pub(crate) fn shed_after_cpu_write<'gc>(context: &mut UpdateContext<'gc>, target: BitmapData<'gc>) {
 +    if target.width() * target.height() < SHED_PIXELS || target.disposed() {
 +        return;
 +    }
@@ -17517,7 +17940,15 @@ index 206ed5b4..565ef2ef 100644
  }
  
  #[expect(clippy::too_many_arguments)]
-@@ -1705,21 +1773,42 @@ fn blend_and_transform<'gc>(
+@@ -1630,6 +1698,7 @@ pub fn apply_filter<'gc>(
+             dest_region,
+             false,
+         );
++        shed_after_cpu_write(context, target);
+         return;
+     }
+ 
+@@ -1705,21 +1774,42 @@ fn blend_and_transform<'gc>(
      } else {
          let source = source.read_area(source_region, context.renderer);
          let opaque = !dest.transparency();
@@ -17575,7 +18006,15 @@ index 206ed5b4..565ef2ef 100644
          }
      }
  
-@@ -1898,8 +1987,12 @@ pub fn draw<'gc>(
+@@ -1815,6 +1905,7 @@ pub fn draw<'gc>(
+                         source.transparency(), // If transparent source, blend the pixels. Otherwise they'll be 0xFF alpha and nothing to blend.
+                     );
+                 }
++                shed_after_cpu_write(context, target);
+                 return Ok(());
+             }
+         }
+@@ -1898,8 +1989,12 @@ pub fn draw<'gc>(
          commands
      };
  
@@ -17589,7 +18028,7 @@ index 206ed5b4..565ef2ef 100644
      // If we have another dirty area to preserve, expand this to include it
      if let Some(old) = include_dirty_area {
          dirty_region.union(old);
-@@ -1916,6 +2009,9 @@ pub fn draw<'gc>(
+@@ -1916,6 +2011,9 @@ pub fn draw<'gc>(
      match image {
          Some(sync_handle) => {
              write.set_gpu_dirty(context.gc(), sync_handle, dirty_region);
@@ -18927,7 +19366,7 @@ index 8954fb23..97d715ba 100644
  
      fn get(&self, key: SwfMovie<'gc>) -> Option<&MovieLibrary<'gc>> {
 diff --git a/core/src/loader.rs b/core/src/loader.rs
-index c4b25cbb..4770fcb2 100644
+index c4b25cbb..a09441f4 100644
 --- a/core/src/loader.rs
 +++ b/core/src/loader.rs
 @@ -789,6 +789,9 @@ impl<'gc> MovieLoader<'gc> {
@@ -18951,7 +19390,55 @@ index c4b25cbb..4770fcb2 100644
  
              MovieLoader::movie_loader_complete(handle, uc, None, status, redirected)
          })?;
-@@ -978,6 +981,8 @@ pub fn load_root_movie<'gc>(
+@@ -945,7 +948,7 @@ pub fn load_root_movie<'gc>(
+ 
+     Box::pin(async move {
+         let fetch = player.lock().unwrap().fetch(request, FetchReason::LoadSwf);
+-        let response = fetch.await.map_err(|error| {
++        let mut response = fetch.await.map_err(|error| {
+             player
+                 .lock()
+                 .unwrap()
+@@ -954,13 +957,18 @@ pub fn load_root_movie<'gc>(
+             error.error
+         })?;
+         let swf_url = response.url().into_owned();
+-        let body = response.body().await.inspect_err(|error| {
+-            player
+-                .lock()
+-                .unwrap()
+-                .ui()
+-                .display_root_movie_download_failed_message(true, error.to_string());
+-        })?;
++        // A file is read as it's unpacked, never all at once.
++        let file = response.take_file();
++        let body = match file {
++            Some(_) => Vec::new(),
++            None => response.body().await.inspect_err(|error| {
++                player
++                    .lock()
++                    .unwrap()
++                    .ui()
++                    .display_root_movie_download_failed_message(true, error.to_string());
++            })?,
++        };
+ 
+         // The spoofed root movie URL takes precedence over the actual URL.
+         let spoofed_or_swf_url = player
+@@ -970,7 +978,11 @@ pub fn load_root_movie<'gc>(
+             .map(|u| u.to_string())
+             .unwrap_or(swf_url);
+ 
+-        let mut movie = SwfMovieData::from_data(&body, spoofed_or_swf_url, None, None)
++        let movie = match file {
++            Some((file, length)) => SwfMovieData::from_reader(file, length as usize, spoofed_or_swf_url, None, None),
++            None => SwfMovieData::from_data(&body, spoofed_or_swf_url, None, None),
++        };
++        let mut movie = movie
+             .inspect_err(|error| {
+                 player
+                     .lock()
+@@ -978,6 +990,8 @@ pub fn load_root_movie<'gc>(
                      .ui()
                      .display_root_movie_download_failed_message(true, error.to_string());
              })?;
@@ -18960,7 +19447,7 @@ index c4b25cbb..4770fcb2 100644
          on_metadata(movie.header());
          movie.append_parameters(parameters);
          player.lock().unwrap().mutate_with_update_context(|uc| {
-@@ -1401,7 +1406,7 @@ pub fn load_sound_avm1<'gc>(
+@@ -1401,7 +1415,7 @@ pub fn load_sound_avm1<'gc>(
  
  /// Kick off a synchronous AVM1 audio load.
  /// This will block execution until the sound has been loaded.
@@ -18969,7 +19456,7 @@ index c4b25cbb..4770fcb2 100644
  pub fn load_sound_avm1_blocking<'gc>(
      uc: &mut UpdateContext<'gc>,
      sound_object: Object<'gc>,
-@@ -2366,7 +2371,7 @@ impl<'gc> MovieLoader<'gc> {
+@@ -2366,7 +2380,7 @@ impl<'gc> MovieLoader<'gc> {
      fn load_error_swf(mc: MovieClip<'gc>, uc: &mut UpdateContext<'gc>, mut swf_url: String) {
          // If a local URL is fetched using the flash plugin, the _url property
          // won't be changed => It keeps being the parent SWF URL.
@@ -18979,7 +19466,7 @@ index c4b25cbb..4770fcb2 100644
              && url.scheme() == "file"
          {
 diff --git a/core/src/player.rs b/core/src/player.rs
-index 2ff44500..f6e0a951 100644
+index 2ff44500..eed90f7f 100644
 --- a/core/src/player.rs
 +++ b/core/src/player.rs
 @@ -340,6 +340,10 @@ pub struct Player {
@@ -19024,7 +19511,15 @@ index 2ff44500..f6e0a951 100644
                  run_mouse_pick(context, true)
              } else {
                  None
-@@ -2027,6 +2041,7 @@ impl Player {
+@@ -2008,6 +2022,7 @@ impl Player {
+ 
+     #[instrument(level = "debug", skip_all)]
+     pub fn run_frame(&mut self) {
++        crate::bitmap::bitmap_data::next_frame();
+         let frame_time = self.frame_time(750_000_000.0);
+         let frame_time = Duration::from_nanos(frame_time as u64);
+         let (mut execution_limit, may_execute_while_streaming) = match self.load_behavior {
+@@ -2027,6 +2042,7 @@ impl Player {
              return;
          }
  
@@ -19032,7 +19527,7 @@ index 2ff44500..f6e0a951 100644
          self.update(|context| {
              // TODO: Is this order correct?
              run_all_phases_avm2(context);
-@@ -2419,7 +2434,9 @@ impl Player {
+@@ -2419,7 +2435,9 @@ impl Player {
          self.mutate_with_update_context(|context| {
              Self::update_drag(context);
          });
@@ -19043,7 +19538,7 @@ index 2ff44500..f6e0a951 100644
  
          // GC
          self.gc_arena.borrow_mut().collect_debt();
-@@ -2427,6 +2444,20 @@ impl Player {
+@@ -2427,6 +2445,20 @@ impl Player {
          rval
      }
  
@@ -19064,7 +19559,7 @@ index 2ff44500..f6e0a951 100644
      pub fn flush_shared_objects(&mut self) {
          self.update(|context| {
              if let Some(mut avm1_activation) =
-@@ -3127,6 +3158,7 @@ impl PlayerBuilder {
+@@ -3127,6 +3159,7 @@ impl PlayerBuilder {
                      RunState::Suspended
                  },
                  needs_render: true,
@@ -19072,7 +19567,7 @@ index 2ff44500..f6e0a951 100644
                  self_reference: self_ref.clone(),
                  load_behavior: self.load_behavior,
                  spoofed_url: self.spoofed_url.clone(),
-@@ -3154,6 +3186,17 @@ impl PlayerBuilder {
+@@ -3154,6 +3187,17 @@ impl PlayerBuilder {
          // Finalize configuration and load the movie.
          let mut player_lock = player.lock().unwrap();
  
@@ -19301,6 +19796,51 @@ index 5475d6ef..8b4df6ef 100644
      } else {
          // NaN/Infinity goes to 0.
          0
+diff --git a/render/src/utils.rs b/render/src/utils.rs
+index 6e7d0041..35bb361c 100644
+--- a/render/src/utils.rs
++++ b/render/src/utils.rs
+@@ -219,7 +219,7 @@ fn decode_jpeg(
+ 
+     // Decompress the alpha data (DEFLATE compression).
+     if let Some(alpha_data) = alpha_data {
+-        let alpha_data = decompress_zlib(alpha_data)?;
++        let alpha_data = decompress_zlib(alpha_data, (width as usize) * (height as usize))?;
+ 
+         if alpha_data.len() == decoded_data.len() / 3 {
+             let rgba: Vec<_> = decoded_data
+@@ -269,8 +269,17 @@ pub fn decode_define_bits_lossless(
+ ) -> Result<Bitmap<'static>, Error> {
+     validate_size(swf_tag.width.into(), swf_tag.height.into())?;
+ 
+-    // Decompress the image data (DEFLATE compression).
+-    let mut decoded_data = decompress_zlib(swf_tag.data.as_ref())?;
++    // Decompress the image data (DEFLATE compression), into room for all of it: grown by doubling, a large picture
++    // took up to three times its size for a moment (Super Mario Bros. Crossover's ran out of memory on the Xbox 360).
++    let (width, height) = (swf_tag.width as usize, swf_tag.height as usize);
++    let expected = match swf_tag.format {
++        swf::BitmapFormat::Rgb15 => ((width + 1) & !1) * height * 2,
++        swf::BitmapFormat::Rgb32 => width * height * 4,
++        swf::BitmapFormat::ColorMap8 { num_colors } => {
++            (num_colors as usize + 1) * if swf_tag.version == 2 { 4 } else { 3 } + ((width + 3) & !3) * height
++        }
++    };
++    let mut decoded_data = decompress_zlib(swf_tag.data.as_ref(), expected)?;
+ 
+     let has_alpha = swf_tag.version == 2;
+ 
+@@ -517,8 +526,9 @@ pub fn unmultiply_alpha_rgba(rgba: &mut [u8]) {
+ }
+ 
+ /// Decodes zlib-compressed data.
+-fn decompress_zlib(data: &[u8]) -> Result<Vec<u8>, Error> {
+-    let mut out_data = Vec::new();
++/// `expected`: how many bytes there should be, room made for at once.
++fn decompress_zlib(data: &[u8], expected: usize) -> Result<Vec<u8>, Error> {
++    let mut out_data = Vec::with_capacity(expected);
+     let mut decoder = flate2::bufread::ZlibDecoder::new(data);
+     decoder
+         .read_to_end(&mut out_data)
 diff --git a/swf/src/read.rs b/swf/src/read.rs
 index 81416322..832cb64c 100644
 --- a/swf/src/read.rs

@@ -38,9 +38,13 @@ _Noreturn void host_fail(const char *format, ...) __attribute__((format(printf, 
 // The log's last lines, kept for crash.txt (host/crash.c): each line logged, and the file written as the program fails.
 void crash_note(const char *line);
 void crash_write(const char *reason);
+// Whether this is the program's first failure, for host_fail; other threads failing after it never come back.
+bool crash_first(void);
 
 // wasm.c: runs the game to its end.
 void wasm_run(uint32_t memory_mb);
+// While held, the game's memory doesn't grow (player/src/alloc.rs, parking).
+void game_memory_hold(bool held);
 // wasi.c: `root` is the folder the game sees as /.
 void wasi_init(const char *root, const char *const *args, const char *const *env);
 // The folder the game's "/" is, or "." before wasi_init.
@@ -69,6 +73,20 @@ void platform_audio(const float *stereo, uint32_t frames);
 // it: false if there isn't that much free.
 void *platform_memory(uint32_t mb, uint64_t bytes);
 bool platform_memory_grow(uint64_t bytes);
+// Frees at least so many bytes by sending some of the game's memory to the swap file, where there is one.
+bool platform_make_room(uint32_t bytes);
+// The kernel's about to read or write the game's memory there: on the console it's brought back from the swap first.
+void platform_kernel_uses(const void *at, uint32_t bytes);
+// After platform_kernel_uses, once the kernel is done with them: the pages may go to the swap again.
+void platform_kernel_done(const void *at, uint32_t bytes);
+// How many MB of the game's memory are in the swap file now.
+uint32_t platform_swapped_mb(void);
+// Whether there's a swap file for the game's memory.
+bool platform_swap_ready(void);
+// Turns the swap on or off (the graphics options); whether there's one to turn.
+bool platform_swap_set(bool on);
+// The swap warning, premultiplied RGBA, w by h, for the screen at x, y: drawn over the frame shown as pages go out.
+void platform_swap_banner(const uint8_t *rgba, uint32_t w, uint32_t h, uint32_t x, uint32_t y);
 // How many MB there are for more textures, those there are taking `textures`.
 uint32_t platform_free_mb(uint32_t textures);
 // Called on a new thread, the nth from 1.

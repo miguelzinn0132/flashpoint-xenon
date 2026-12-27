@@ -3,12 +3,22 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
+#include <unistd.h>
 #include <xsdk/audio.h>
 #include <xsdk/kernel.h>
 #include <xsdk/log.h>
 #include <xsdk/net.h>
 #include <xsdk/thread.h>
+// xsdk-edge's swap: the game's pages go to a file beside the .xex when the console runs short (xsdk/swap.h).
+#if __has_include(<xsdk/swap.h>)
+#include <xsdk/present.h>
+#include <xsdk/swap.h>
+#define SWAP 1
+#else
+#define SWAP 0
+#endif
 
 #include "host.h"
 #include "jit.h"
@@ -108,6 +118,7 @@ void host_fail(const char *format, ...) {
 	char line[512];
 	vsnprintf(line, sizeof line, format, a);
 	va_end(a);
+	if (!crash_first()) abort();
 	write_now();
 	xsdk_log_write("FAILED: %s", line);
 	log_memory("then");
@@ -134,8 +145,135 @@ static bool commit(uint32_t bytes) {
 		host_log("game's memory: %u MB more: %08X", (unsigned)(more >> 20), (unsigned)status);
 		return false;
 	}
+#if SWAP
+	xsdk_swap_committed(at, more);
+#endif
 	memory_committed += more;
 	return true;
+}
+// Sends so many MB of the game's least used pages to the swap file; whether it freed them.
+#if SWAP
+// The swap warning's pixels, premultiplied RGBA, and where it goes on the screen (player/src/main.rs): drawn over the
+// frame on screen when pages go out, for a game stuck in a long frame shows no frame of its own with it.
+static struct {
+	pthread_mutex_t lock;
+	uint8_t *rgba;
+	uint32_t w, h, x, y;
+	double drawn;
+} banner = {PTHREAD_MUTEX_INITIALIZER, NULL, 0, 0, 0, 0, 0};
+static double seconds(void) {
+	struct timespec t;
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
+}
+// At most four times a second; whatever thread sends pages out.
+static void show_banner(void) {
+	if (pthread_mutex_trylock(&banner.lock)) return;
+	const double now = seconds();
+	if (banner.rgba && now - banner.drawn >= 0.25) {
+		xsdk_present_draw_over_shown(banner.rgba, banner.w, banner.h, banner.x, banner.y);
+		banner.drawn = now;
+	}
+	pthread_mutex_unlock(&banner.lock);
+}
+#endif
+void platform_swap_banner(const uint8_t *rgba, uint32_t w, uint32_t h, uint32_t x, uint32_t y) {
+#if SWAP
+	pthread_mutex_lock(&banner.lock);
+	free(banner.rgba);
+	banner.rgba = NULL;
+	if (rgba && w && h && w <= 1280 && h <= 720 && (banner.rgba = malloc((size_t)w * h * 4))) {
+		memcpy(banner.rgba, rgba, (size_t)w * h * 4);
+		banner.w = w, banner.h = h, banner.x = x, banner.y = y;
+	}
+	pthread_mutex_unlock(&banner.lock);
+#else
+	(void)rgba, (void)w, (void)h, (void)x, (void)y;
+#endif
+}
+// The player's choice in the graphics options (player/src/settings.rs): off, nothing more goes to the file, and the
+// game's memory stops at NO_SWAP_MB, what the console has room for beside textures.
+static volatile bool swap_on = true;
+enum { NO_SWAP_MB = 304 };
+static bool swap_out_mb(uint32_t mb) {
+#if SWAP
+	if (!swap_on) return false;
+	uint32_t freed = xsdk_swap_out(mb << 20);
+	if (freed) show_banner();
+	if (freed >= 8u << 20) {
+		XsdkSwapStats s;
+		xsdk_swap_stats(&s);
+		host_log("swap: %u MB to the file, %u MB there now", (unsigned)(freed >> 20), (unsigned)(s.out / 16));
+	}
+	return freed >= mb << 20;
+#else
+	(void)mb;
+	return false;
+#endif
+}
+#if SWAP
+// Every 5 s while the swap is busy, what it wrote and read: a game frozen on it logs nothing else.
+static void *watch_swap(void *unused) {
+	(void)unused;
+	XsdkSwapStats was = {0};
+	for (;;) {
+		sleep(5);
+		XsdkSwapStats s;
+		xsdk_swap_stats(&s);
+		if (s.written != was.written || s.read != was.read) show_banner();
+		if (s.written != was.written || s.read != was.read || s.errors != was.errors)
+			host_log("swap: %u MB in the file; in 5 s %u MB written, %u MB read back, %u soft faults; %u MB free%s",
+				(unsigned)(s.out / 16), (unsigned)((s.written - was.written) / 16), (unsigned)((s.read - was.read) / 16),
+				(unsigned)(s.soft_faults - was.soft_faults), (unsigned)platform_free_mb(0), s.errors != was.errors ? "; errors" : "");
+		was = s;
+	}
+	return NULL;
+}
+#endif
+bool platform_make_room(uint32_t bytes) {
+	uint32_t need = LEFT_MB + (bytes >> 20) + 1, free_mb = platform_free_mb(0);
+	return free_mb < need && swap_out_mb(need - free_mb);
+}
+#if SWAP
+static bool swap_ready;
+#endif
+bool platform_swap_set(bool on) {
+	swap_on = on;
+#if SWAP
+	return swap_ready;
+#else
+	return false;
+#endif
+}
+bool platform_swap_ready(void) {
+#if SWAP
+	return swap_ready && swap_on;
+#else
+	return false;
+#endif
+}
+uint32_t platform_swapped_mb(void) {
+#if SWAP
+	XsdkSwapStats s;
+	xsdk_swap_stats(&s);
+	return s.out / 16;
+#else
+	return 0;
+#endif
+}
+void platform_kernel_uses(const void *at, uint32_t bytes) {
+#if SWAP
+	xsdk_swap_hold(at, bytes);
+#else
+	(void)at, (void)bytes;
+#endif
+}
+void platform_kernel_done(const void *at, uint32_t bytes) {
+#if SWAP
+	xsdk_swap_let_go(at, bytes);
+#else
+	(void)at, (void)bytes;
+#endif
 }
 void *platform_memory(uint32_t mb, uint64_t bytes) {
 	void *base = NULL;
@@ -143,6 +281,18 @@ void *platform_memory(uint32_t mb, uint64_t bytes) {
 	NTSTATUS status = NtAllocateVirtualMemory(&base, &room, MEM_RESERVE | MEM_LARGE_PAGES, PAGE_READWRITE, 0);
 	if (NT_SUCCESS(status)) {
 		memory_base = base;
+#if SWAP
+		char path[512];
+		snprintf(path, sizeof path, "%s/swap.bin", wasi_root());
+		if (!xsdk_swap_open(path, base, room)) host_log("swap: none");
+		else {
+			swap_ready = true;
+			// Pages coming back keep this free too, or the console's file system crawls.
+			xsdk_swap_reserve(LEFT_MB << 20);
+			pthread_t watcher;
+			pthread_create(&watcher, NULL, watch_swap, NULL);
+		}
+#endif
 		if (commit((uint32_t)bytes)) {
 			log_memory("after the game's memory");
 			return base;
@@ -161,10 +311,18 @@ void *platform_memory(uint32_t mb, uint64_t bytes) {
 }
 bool platform_memory_grow(uint64_t bytes) {
 	if (!memory_base) return true;
-	// Textures, threads and sound need some, or the console stops.
-	if (bytes > memory_committed && platform_free_mb(0) < LEFT_MB + (uint32_t)((bytes - memory_committed) >> 20)) {
-		host_log("game's memory: no room to grow to %u MB", (unsigned)(bytes >> 20));
+	if (!platform_swap_ready() && bytes > (uint64_t)NO_SWAP_MB << 20 && bytes > memory_committed) {
+		host_log("game's memory: no room to grow to %u MB without the swap", (unsigned)(bytes >> 20));
 		return false;
+	}
+	// Textures, threads and sound need some, or the console stops.
+	uint32_t more_mb = bytes > memory_committed ? (uint32_t)((bytes - memory_committed) >> 20) : 0;
+	if (more_mb || bytes > memory_committed) {
+		uint32_t free_mb = platform_free_mb(0);
+		if (free_mb < LEFT_MB + more_mb && !swap_out_mb(LEFT_MB + more_mb + 1 - free_mb)) {
+			host_log("game's memory: no room to grow to %u MB", (unsigned)(bytes >> 20));
+			return false;
+		}
 	}
 	return commit((uint32_t)bytes);
 }
@@ -186,6 +344,16 @@ bool platform_running(void) { return true; }
 bool platform_wants_frame(unsigned frame) {
 	if (frame != UINT32_MAX) frames = frame;
 	if (frame != UINT32_MAX && frame % 600 == 0) log_memory("memory");
+#if SWAP
+	// Short of memory, a few pages a frame are watched, for the swap to know which the game doesn't use.
+	if (frame != UINT32_MAX && frame % 4 == 0 && platform_free_mb(0) < 2 * LEFT_MB + 16) xsdk_swap_watch(64);
+	// Textures and the kernel take what the game's memory leaves free; at none the console crawled, each page coming
+	// back sending another out first. So the swap keeps LEFT_MB free whatever took it.
+	if (frame != UINT32_MAX) {
+		uint32_t free_mb = platform_free_mb(0);
+		if (free_mb < LEFT_MB) swap_out_mb(LEFT_MB + 8 - free_mb);
+	}
+#endif
 	return testing && (frame == UINT32_MAX || frame % (script_lines ? 50 : 200) == (script_lines ? 0 : 100));
 }
 void platform_frame(unsigned frame, const uint8_t *p, uint32_t w, uint32_t h) {
@@ -330,18 +498,25 @@ void platform_release(uint8_t *at, uint8_t *end) {
 	if (!memory_base) return;
 	void *base = at;
 	uint32_t size = (uint32_t)(end - at);
+#if SWAP
+	xsdk_swap_decommitted(at, size);
+#endif
 	NTSTATUS status = NtFreeVirtualMemory(&base, &size, MEM_DECOMMIT, 0);
 	if (!NT_SUCCESS(status)) host_log("game's memory: %u MB not given back: %08X", (unsigned)((end - at) >> 20), (unsigned)status);
 }
 bool platform_retake(uint8_t *at, uint8_t *end) {
 	if (!memory_base) return true;
 	uint32_t size = (uint32_t)(end - at);
-	if (platform_free_mb(0) < LEFT_MB + (size >> 20)) {
+	uint32_t free_mb = platform_free_mb(0);
+	if (free_mb < LEFT_MB + (size >> 20) && !swap_out_mb(LEFT_MB + (size >> 20) + 1 - free_mb)) {
 		host_log("game's memory: no room to take back %u MB", (unsigned)(size >> 20));
 		return false;
 	}
 	void *base = at;
 	NTSTATUS status = NtAllocateVirtualMemory(&base, &size, MEM_COMMIT | MEM_LARGE_PAGES, PAGE_READWRITE, 0);
 	if (!NT_SUCCESS(status)) host_log("game's memory: %u MB not taken back: %08X", (unsigned)(size >> 20), (unsigned)status);
+#if SWAP
+	else xsdk_swap_committed(at, size);
+#endif
 	return NT_SUCCESS(status);
 }

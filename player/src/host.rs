@@ -4,6 +4,10 @@
 unsafe extern "C" {
     safe fn running() -> u32;
     safe fn free_mb() -> u32;
+    safe fn swapped_mb() -> u32;
+    safe fn swap_ready() -> u32;
+    safe fn swap_set(on: u32) -> u32;
+    fn swap_banner(rgba: *const u8, w: u32, h: u32, x: u32, y: u32);
     fn pad_read(index: u32, to: *mut i32) -> u32;
     fn audio_queue(samples: *const f32, frames: u32);
     safe fn texture_create(w: u32, h: u32) -> u32;
@@ -162,6 +166,28 @@ pub struct Texture {
 /// How many MB the console has free, the game's memory and pictures being out of it already.
 pub fn memory_free_mb() -> u32 {
     free_mb()
+}
+/// How many MB of the game's memory are in the swap file on the console's drive, 0 where there's none.
+pub fn memory_swapped_mb() -> u32 {
+    swapped_mb()
+}
+/// The swap warning as it's drawn over the frame on screen when pages go out, premultiplied RGBA, `w` by `h`, at x, y.
+pub fn set_swap_banner(rgba: &[u8], w: u32, h: u32, x: u32, y: u32) {
+    assert!(rgba.len() >= (w * h * 4) as usize, "a banner past its pixels");
+    unsafe { swap_banner(rgba.as_ptr(), w, h, x, y) }
+}
+/// Whether there's a swap file on the console's drive for the game's memory, and it's on.
+pub fn memory_swap_ready() -> bool {
+    swap_ready() != 0
+}
+static SWAP_THERE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Turns the swap on or off, as the graphics options have it.
+pub fn set_swap(on: bool) {
+    SWAP_THERE.store(swap_set(on as u32) != 0, std::sync::atomic::Ordering::Relaxed);
+}
+/// Whether there's a swap to turn on or off: on the console, with xsdk-edge's.
+pub fn swap_there() -> bool {
+    SWAP_THERE.load(std::sync::atomic::Ordering::Relaxed)
 }
 /// The game's memory that's in use, or free but not given back (crate::alloc::park).
 pub fn memory_used() -> usize {

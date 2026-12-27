@@ -13,6 +13,8 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering::*};
 unsafe extern "C" {
     fn release(at: *mut u8, bytes: usize) -> usize;
     fn retake(at: *mut u8, bytes: usize) -> u32;
+    /// 1: the memory doesn't grow, for any thread, till 0.
+    fn hold_growth(held: u32);
 }
 
 /// Parcels: free memory a game left, held as blocks so nothing writes in them, their pages given back to the console.
@@ -39,18 +41,27 @@ fn unlock() {
     PARKING.store(false, Release);
 }
 fn parcel_layout(bytes: usize) -> Layout {
+    // Aligned to 8, no more: past that the standard allocator's realloc makes a new block and copies (Rust's
+    // realloc_fallback), which for a parcel would read pages given back. dlmalloc's own shrinks one where it is.
     // SAFETY: as in whole_page.
-    unsafe { Layout::from_size_align_unchecked(bytes, 16) }
+    unsafe { Layout::from_size_align_unchecked(bytes, 8) }
 }
 /// The memory given back.
 pub fn parked() -> usize {
     PARKED.load(Relaxed)
 }
-/// Holds free memory as parcels and gives their pages back, but none that the game's memory would grow for.
+/// The largest parcel; each size after is half the one before, down to the smallest.
+const LARGEST: usize = 256 << 20;
+const SMALLEST: usize = 256 << 10;
+/// Holds free memory as parcels and gives their pages back, but none that the game's memory would grow for. A large
+/// free stretch is one parcel, or a few side by side, so that a large block can be had from it again (`unpark_span`).
 pub fn park() {
     lock();
+    // Trying for a size there's no stretch for mustn't grow the memory.
+    unsafe { hold_growth(1) };
     let mut held = PARCELS_HELD.load(Relaxed);
-    for bytes in [16 << 20, 4 << 20, 1 << 20, 256 << 10] {
+    let mut bytes = LARGEST;
+    while bytes >= SMALLEST {
         while held < PARCELS {
             let before = std::arch::wasm32::memory_size::<0>();
             let p = unsafe { System.alloc(parcel_layout(bytes)) };
@@ -69,13 +80,125 @@ pub fn park() {
             PARKED.fetch_add(released, Relaxed);
             held += 1;
         }
+        bytes /= 2;
     }
     PARCELS_HELD.store(held, Relaxed);
+    unsafe { hold_growth(0) };
     unlock();
 }
-/// One parcel back to the allocator: false if there's none, or no room for its pages.
-fn unpark() -> bool {
-    lock();
+/// Forgets parcel `n`, keeping the others' order.
+fn forget(n: usize) {
+    let held = PARCELS_HELD.load(Relaxed);
+    for k in n..held - 1 {
+        let (to, from) = (&PARCEL[k], &PARCEL[k + 1]);
+        to.at.store(from.at.load(Relaxed), Relaxed);
+        to.bytes.store(from.bytes.load(Relaxed), Relaxed);
+        to.released.store(from.released.load(Relaxed), Relaxed);
+    }
+    PARCELS_HELD.store(held - 1, Relaxed);
+}
+/// What's between two blocks side by side: the standard allocator's own data on the second.
+const BETWEEN: usize = 64;
+/// More than a block asks for, for its alignment and the allocator's own data.
+const SLACK: usize = 128 << 10;
+/// Parcels back for one block of `need` bytes, as one free stretch: the end of one parcel and all of those just after
+/// it, side by side, the fewest bytes that make it. False if no parcels make one, or the console hasn't room for them.
+/// Infiltrating the Airship and Sierra 7 failed for some 38 MB each, after other games, with parcels of 16 MB.
+fn unpark_span(need: usize) -> bool {
+    let held = PARCELS_HELD.load(Relaxed);
+    let at = |n: usize| PARCEL[n].at.load(Relaxed);
+    let bytes = |n: usize| PARCEL[n].bytes.load(Relaxed);
+    // The parcels by address, sorted where they are: nothing here may take memory.
+    let mut order = [0u16; PARCELS];
+    for n in 0..held {
+        let mut k = n;
+        while k > 0 && at(order[k - 1] as usize) > at(n) {
+            order[k] = order[k - 1];
+            k -= 1;
+        }
+        order[k] = n as u16;
+    }
+    // The best: (bytes taken back, first's place in `order`, last's place, bytes of the first's end).
+    let mut best: Option<(usize, usize, usize, usize)> = None;
+    let want = need + SLACK;
+    for last in 0..held {
+        let (mut whole, mut first) = (0, last);
+        loop {
+            let b = bytes(order[first] as usize);
+            let rest = want - whole;
+            let cost = if b >= rest + 2 * PAGE { whole + rest } else if b >= rest { whole + b } else { usize::MAX };
+            if cost != usize::MAX {
+                if best.is_none_or(|(c, ..)| cost < c) {
+                    best = Some((cost, first, last, rest.min(b)));
+                }
+                break;
+            }
+            whole += b;
+            // The next to the left must end where this one starts.
+            if first == 0 {
+                break;
+            }
+            let left = order[first - 1] as usize;
+            if at(order[first] as usize) - (at(left) + bytes(left)) > BETWEEN {
+                break;
+            }
+            first -= 1;
+        }
+    }
+    let Some((_, first, last, end)) = best else { return false };
+    // Its pages back: the first's end, then the others whole. If the console hasn't room, those taken go back again.
+    let head = order[first] as usize;
+    let partial = end + 2 * PAGE <= bytes(head);
+    let cut = if partial { (at(head) + bytes(head) - end).next_multiple_of(PAGE) - PAGE } else { at(head) };
+    let ranges = |k: usize| -> (usize, usize) {
+        let n = order[k] as usize;
+        // From the page before the cut, as the allocator writes the free end's own data just before it.
+        if k == first && partial { (cut - PAGE, at(n) + bytes(n) - (cut - PAGE)) } else { (at(n), bytes(n)) }
+    };
+    for k in first..=last {
+        let (p, b) = ranges(k);
+        if unsafe { retake(p as *mut u8, b) } == 0 {
+            for j in first..k {
+                let (p, b) = ranges(j);
+                unsafe { release(p as *mut u8, b) };
+            }
+            return false;
+        }
+    }
+    // Then to the allocator, which joins them: the first made shorter where it is, or freed, and the others freed.
+    let mut gone = [0u16; PARCELS];
+    let mut count = 0;
+    for k in first..=last {
+        let n = order[k] as usize;
+        let (p, b, released) = (at(n) as *mut u8, bytes(n), PARCEL[n].released.load(Relaxed));
+        if k == first && partial {
+            let keep = cut - at(n);
+            let q = unsafe { System.realloc(p, parcel_layout(b), keep) };
+            assert!(q == p, "a parcel moved as it shrank");
+            let back = released.min(b - keep + PAGE);
+            PARKED.fetch_sub(back, Relaxed);
+            PARCEL[n].released.store(released - back, Relaxed);
+            PARCEL[n].bytes.store(keep, Relaxed);
+        } else {
+            PARKED.fetch_sub(released, Relaxed);
+            unsafe { System.dealloc(p, parcel_layout(b)) };
+            gone[count] = n as u16;
+            count += 1;
+        }
+    }
+    // Forgotten from the highest place down, so the places of those still to go stay as they were.
+    gone[..count].sort_unstable_by(|a, b| b.cmp(a));
+    for &n in &gone[..count] {
+        forget(n as usize);
+    }
+    true
+}
+/// What of a parcel comes back when there's no room for all of it.
+const PIECE: usize = 1 << 20;
+/// One parcel back to the allocator, or its last `PIECE` if the console hasn't room for all of it: false if there's
+/// none, or no room even for that. Taking back only whole ones, Bloons TD 5 after Dino Run failed for 68 bytes, with
+/// only 16 MB parcels left and 30 MB free, which the host keeps 24 of.
+fn unpark_last() -> bool {
     let held = PARCELS_HELD.load(Relaxed);
     let mut done = false;
     if held > 0 {
@@ -86,16 +209,40 @@ fn unpark() -> bool {
             PARCELS_HELD.store(held - 1, Relaxed);
             unsafe { System.dealloc(p, parcel_layout(bytes)) };
             done = true;
+        } else if bytes > 2 * PIECE
+            && let end = p as usize + bytes
+            // The cut, on a page's start: the host takes back whole pages within what it's given. The page before
+            // comes back too, as dlmalloc writes the free end's own data just before the cut.
+            && let cut = (end - PIECE).next_multiple_of(1 << 16)
+            && unsafe { retake((cut - (1 << 16)) as *mut u8, end - (cut - (1 << 16))) } != 0
+        {
+            // A block made smaller stays where it is (dlmalloc's realloc); its end goes to the free blocks. It isn't
+            // copied, which would read pages given back.
+            let q = unsafe { System.realloc(p, parcel_layout(bytes), cut - p as usize) };
+            assert!(q == p, "a parcel moved as it shrank");
+            let released = c.released.load(Relaxed);
+            let back = released.min(end - (cut - (1 << 16)));
+            PARKED.fetch_sub(back, Relaxed);
+            c.released.store(released - back, Relaxed);
+            c.bytes.store(cut - p as usize, Relaxed);
+            done = true;
         }
     }
+    done
+}
+/// Parcels back for a block of `need` bytes: a large one gets a stretch of its size (the last parcel wouldn't do, and
+/// its pages would be taken for nothing), a small one the last parcel or its end.
+fn unpark(need: usize) -> bool {
+    lock();
+    let done = if need > PIECE { unpark_span(need) } else { unpark_last() };
     unlock();
     done
 }
-/// What `get` gives, with parcels back for it till it gives something or there are none.
+/// What `get` gives, with parcels back for a block of `need` bytes till it gives something or there are none.
 #[inline]
-fn with_parcels(mut get: impl FnMut() -> *mut u8) -> *mut u8 {
+fn with_parcels(need: usize, mut get: impl FnMut() -> *mut u8) -> *mut u8 {
     let mut p = get();
-    while p.is_null() && PARCELS_HELD.load(Relaxed) > 0 && unpark() {
+    while p.is_null() && PARCELS_HELD.load(Relaxed) > 0 && unpark(need) {
         p = get();
     }
     p
@@ -308,14 +455,14 @@ fn whole_page() -> Layout {
 unsafe impl GlobalAlloc for Blocks {
     #[inline]
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        let Some(n) = class(l) else { return with_parcels(|| unsafe { System.alloc(l) }) };
+        let Some(n) = class(l) else { return with_parcels(l.size(), || unsafe { System.alloc(l) }) };
         if KEEPS.get() {
             let p = unsafe { (*HEAP.0.get()).alloc(n) };
             if !p.is_null() {
                 return p;
             }
         }
-        with_parcels(|| unsafe { System.alloc(whole(n)) })
+        with_parcels(WHOLE, || unsafe { System.alloc(whole(n)) })
     }
     #[inline]
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
@@ -335,7 +482,7 @@ unsafe impl GlobalAlloc for Blocks {
     }
     unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
         if class(l).is_none() {
-            return with_parcels(|| unsafe { System.alloc_zeroed(l) });
+            return with_parcels(l.size(), || unsafe { System.alloc_zeroed(l) });
         }
         let p = unsafe { self.alloc(l) };
         if !p.is_null() {
@@ -347,7 +494,7 @@ unsafe impl GlobalAlloc for Blocks {
         // SAFETY: the caller promises a valid size for the alignment.
         let to = unsafe { Layout::from_size_align_unchecked(size, l.align()) };
         match (class(l), class(to)) {
-            (None, None) => with_parcels(|| unsafe { System.realloc(p, l, size) }),
+            (None, None) => with_parcels(size, || unsafe { System.realloc(p, l, size) }),
             (Some(a), Some(b)) if a == b => p,
             _ => {
                 let new = unsafe { self.alloc(to) };

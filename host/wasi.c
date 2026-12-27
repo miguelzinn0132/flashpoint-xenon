@@ -247,16 +247,24 @@ static U32 transfer(U32 fd, U32 vectors, U32 count, U32 done_at, bool writing) {
 			done += left;
 			continue;
 		}
+		char *const held = p;
+		const U32 held_bytes = left;
+		platform_kernel_uses(held, held_bytes);
 		while (left) {
 			ssize_t got = writing ? write(f->fd, p, left) : read(f->fd, p, left);
 			if (got < 0 && errno == EINTR) continue;
 			if (got < 0) {
+				platform_kernel_done(held, held_bytes);
 				if (done) goto out;
 				return failed();
 			}
-			if (got == 0) goto out;
+			if (got == 0) {
+				platform_kernel_done(held, held_bytes);
+				goto out;
+			}
 			done += (U32)got, p += got, left -= (U32)got;
 		}
+		platform_kernel_done(held, held_bytes);
 	}
 out:
 	wr32(done_at, done);

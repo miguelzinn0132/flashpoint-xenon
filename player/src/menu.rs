@@ -18,6 +18,7 @@ enum Item {
     Graphics,
     Nsfw,
     Fps,
+    Swap,
     Type,
     Restart,
     Remove,
@@ -71,7 +72,7 @@ impl Menu {
         Self { game: game.map(|g| (g.0.to_string(), g.1.to_string())), items, at: 0, page: Page::Options, only_keyboard: false, outer: None }
     }
     pub fn every_game() -> Self {
-        Self::new(None, vec![Item::Controls, Item::Graphics, Item::Nsfw, Item::Back])
+        Self::new(None, vec![Item::Controls, Item::Graphics, Item::Nsfw, Item::Exit, Item::Back])
     }
     pub fn of_game(id: &str, title: &str, installed: bool, saved: bool) -> Self {
         let mut items = vec![Item::Play, Item::Favorite, Item::Controls, Item::Graphics];
@@ -137,7 +138,10 @@ impl Menu {
                         Item::Favorite => return Outcome::Favorite,
                         Item::Controls => self.page = Page::Controls(0, 0),
                         Item::Graphics => {
-                            let items = vec![Item::Quality, Item::Fps, Item::Recompiler, Item::Back];
+                            let mut items = vec![Item::Quality, Item::Fps, Item::Recompiler, Item::Back];
+                            if crate::host::swap_there() {
+                                items.insert(3, Item::Swap);
+                            }
                             self.outer = Some((std::mem::replace(&mut self.items, items), self.at));
                             self.at = 0;
                         }
@@ -145,6 +149,11 @@ impl Menu {
                         Item::Fps => {
                             settings.show_fps = !settings.show_fps;
                             settings.save();
+                        }
+                        Item::Swap => {
+                            settings.swap = !settings.swap;
+                            settings.save();
+                            crate::host::set_swap(settings.swap);
                         }
                         Item::Type => self.page = KEYBOARD,
                         Item::Restart => return Outcome::Restart,
@@ -292,10 +301,12 @@ impl Menu {
                         Item::Graphics => "Graphics".into(),
                         Item::Nsfw => format!("Show NSFW games:  {}", if settings.nsfw { "Yes" } else { "No" }),
                         Item::Fps => format!("Show FPS:  {}", if settings.show_fps { "Yes" } else { "No" }),
+                        Item::Swap => format!("Use swap when memory is full:  {}", if settings.swap { "Yes" } else { "No" }),
                         Item::Type => "Type with a keyboard".into(),
                         Item::Restart => "Restart game".into(),
                         Item::Remove => "Remove from the console".into(),
                         Item::DeleteSaves => "Delete save".into(),
+                        Item::Exit if self.game.is_none() => "Exit to the dashboard".into(),
                         Item::Exit => "Exit game".into(),
                         Item::Back => "Back".to_string(),
                     };
