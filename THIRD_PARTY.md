@@ -20,7 +20,7 @@ version" terms allow. The project's own source stays available under GPL version
 | [miniz](https://github.com/richgel999/miniz) 3.0.2 (`host/miniz`) | Unpacking games' zips | MIT | MIT |
 | [curl](https://curl.se) ([curl-xenon](https://github.com/xenosworks/curl-xenon)) | Downloads | curl licence (MIT-style) | curl licence |
 | [Mbed TLS](https://github.com/Mbed-TLS/mbedtls) ([mbedtls-xenon](https://github.com/xenosworks/mbedtls-xenon)) | HTTPS | Apache-2.0 or GPL-2.0-or-later | GPL-2.0-or-later |
-| xsdk (`libxsdk.a`) | The console's system library and title packaging | MIT; includes code from libxenon and Xenia under the 3-clause BSD licence | Their own terms |
+| xsdk (`libxsdk.a`), as [xsdk-edge](https://github.com/miguelzinn0132/xsdk-edge), this project's fork | The console's system library and title packaging, and the swap file | MIT; includes code from libxenon and Xenia under the 3-clause BSD licence | Their own terms |
 | vulkan4xenon | Vulkan graphics on the console's GPU | MIT | MIT |
 | newlib | The C library | Its own permissive licences (`COPYING.NEWLIB`) | Their own terms |
 | libgcc | Compiler runtime | GPL-3.0-or-later with the GCC Runtime Library Exception | The exception |

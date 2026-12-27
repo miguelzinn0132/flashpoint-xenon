@@ -122,9 +122,14 @@ For how specific games run, see [COMPATIBILITY.md](COMPATIBILITY.md).
 ## Building
 
 The port runs Ruffle and the launcher (`player/`, in Rust) as WebAssembly, turned into C by
-[w2c2](https://github.com/turbolent/w2c2), and compiled for the console with the xsdk toolchain, together with a small host
+[w2c2](https://github.com/turbolent/w2c2), and compiled for the console with
+[xsdk-edge](https://github.com/miguelzinn0132/xsdk-edge), this project's fork of xsdk, together with a small host
 (`host/`, in C) for graphics through vulkan4xenon, sound, controllers, files and HTTPS. The same host also builds for
 Linux, to test on a PC.
+
+Since 0.3.0 the console build uses xsdk-edge instead of xsdk. The fork adds a swap file for the game's memory
+(`xsdk/swap.h`), lets a title draw over the frame on screen while it's stuck in a long one, and tells the kernel the
+real screen size, so Aurora's and xbdm's screenshots come out 1280x720 instead of 640x480.
 
 You need:
 
