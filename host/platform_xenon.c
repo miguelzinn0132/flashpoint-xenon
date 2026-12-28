@@ -513,10 +513,18 @@ bool platform_retake(uint8_t *at, uint8_t *end) {
 		return false;
 	}
 	void *base = at;
+#if SWAP
+	// The span starts a page early, on one that wasn't given back and has the allocator's data (player/src/alloc.rs):
+	// if it's in the swap file, committing it made a new page of zeros there, and its data was gone (Bloons TD 5's
+	// MP3 tables, read empty by the sound thread). Back from the file first, and kept in till it's committed.
+	const uint32_t held = size;
+	xsdk_swap_hold(at, held);
+#endif
 	NTSTATUS status = NtAllocateVirtualMemory(&base, &size, MEM_COMMIT | MEM_LARGE_PAGES, PAGE_READWRITE, 0);
 	if (!NT_SUCCESS(status)) host_log("game's memory: %u MB not taken back: %08X", (unsigned)(size >> 20), (unsigned)status);
 #if SWAP
 	else xsdk_swap_committed(at, size);
+	xsdk_swap_let_go(at, held);
 #endif
 	return NT_SUCCESS(status);
 }
