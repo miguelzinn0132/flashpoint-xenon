@@ -98,7 +98,9 @@ pub struct Settings {
     /// Off until the player turns it on.
     pub nsfw: bool,
     pub show_fps: bool,
-    /// The game's memory may go to a swap file on the drive when the console runs short: on until the player turns it off.
+    /// The game's memory may go to a swap file on the drive when the console runs short: off until the player turns it
+    /// on, as it may still corrupt a game's memory. Saved as `use_swap`, so the `swap=1` that 0.3.0 and 0.3.1 saved for
+    /// all is passed over.
     pub swap: bool,
     /// The games the player marked, in the order they were.
     pub favorites: Vec<String>,
@@ -107,7 +109,7 @@ pub struct Settings {
 }
 impl Settings {
     pub fn load() -> Self {
-        let mut s = Self { sort: Sort::DateAdded, descending: false, nsfw: false, show_fps: false, swap: true, favorites: Vec::new(), all: Own::default(), games: BTreeMap::new() };
+        let mut s = Self { sort: Sort::DateAdded, descending: false, nsfw: false, show_fps: false, swap: false, favorites: Vec::new(), all: Own::default(), games: BTreeMap::new() };
         for line in std::fs::read_to_string(PATH).unwrap_or_default().lines() {
             let Some((name, value)) = line.split_once('=') else { continue };
             match name {
@@ -115,7 +117,7 @@ impl Settings {
                 "descending" => s.descending = value == "1",
                 "nsfw" => s.nsfw = value == "1",
                 "show_fps" => s.show_fps = value == "1",
-                "swap" => s.swap = value != "0",
+                "use_swap" => s.swap = value != "0",
                 "favorite" if valid_id(value) && !s.favorites.iter().any(|f| f == value) => s.favorites.push(value.to_string()),
                 _ => {
                     if let Some(name) = name.strip_prefix("all.") {
@@ -132,7 +134,7 @@ impl Settings {
     }
     pub fn save(&self) {
         let mut text = format!(
-            "sort={}\ndescending={}\nnsfw={}\nshow_fps={}\nswap={}\n",
+            "sort={}\ndescending={}\nnsfw={}\nshow_fps={}\nuse_swap={}\n",
             self.sort.label(),
             self.descending as u32,
             self.nsfw as u32,

@@ -53,13 +53,15 @@ impl Presses {
     }
 }
 
-/// The swap warning's bar alone, read back from the GPU, where there's a swap: the host draws it over the frame on screen
-/// when pages go out, for a game stuck in one long frame then draws none of its own (Bloons TD 5's map pages).
+/// The swap warning's fixed parts and digits, read back from the GPU, where there's a swap: the host makes the warning
+/// of them with its turning sign and meter, which the frames show, and draws it over the frame on screen while the
+/// game is stuck in one long frame and draws none of its own (Bloons TD 5's map pages).
 fn swap_banner(canvas: &mut Canvas) -> Option<Vec<u8>> {
-    if !host::memory_swap_ready() {
+    // Where there's one at all, for the player may turn it on in the menu while playing.
+    if !host::swap_there() {
         return None;
     }
-    let (w, h) = (ui::SWAP_BAR.0 as u32, ui::SWAP_BAR.1 as u32);
+    let (w, h) = (ui::SWAP_BAR.0 as u32, (ui::SWAP_BAR.1 + ui::SWAP_GLYPHS) as u32);
     let texture = host::Texture::new(w, h);
     if texture.id == 0 {
         return None;
@@ -94,6 +96,11 @@ fn play(id: &str, title: &str, canvas: &mut Canvas, workers: &net::Workers, spea
         // The swap warning for the host to draw over the frame on screen as pages go out, kept where it goes.
         let banner = swap_banner(canvas);
         let mut banner_top = f32::NAN;
+        // The warning as the host has it now, and its pixels as they came.
+        let (bar_w, bar_h) = (ui::SWAP_BAR.0 as u32, ui::SWAP_BAR.1 as u32);
+        let warning = banner.as_ref().map(|_| host::Texture::new(bar_w, bar_h)).filter(|t| t.id != 0);
+        let mut warning_pixels = vec![0u8; (bar_w * bar_h * 4) as usize];
+        let mut warning_ready = false;
         // Played now; the time is counted while the menu is closed, and kept a minute at a time and at the end.
         settings.add_playtime(id, 0);
         let mut ran = Duration::ZERO;
@@ -155,7 +162,7 @@ fn play(id: &str, title: &str, canvas: &mut Canvas, workers: &net::Workers, spea
                 {
                     banner_top = session.top();
                     let (x, y) = ui::Canvas::swap_bar_at(banner_top);
-                    host::set_swap_banner(rgba, ui::SWAP_BAR.0 as u32, ui::SWAP_BAR.1 as u32, x as u32, y as u32);
+                    host::set_swap_banner(rgba, bar_w, (ui::SWAP_BAR.1 + ui::SWAP_GLYPHS) as u32, x as u32, y as u32);
                 }
                 session.button = swap_shown.then(|| ui::Canvas::swap_close(session.top()));
                 session.input(&pad, dt);
@@ -185,6 +192,15 @@ fn play(id: &str, title: &str, canvas: &mut Canvas, workers: &net::Workers, spea
                 swap_hover = hover;
                 pointer_shown = visible;
             }
+            // Its sign turns while pages move.
+            if let Some(texture) = &warning {
+                let state = if swap_shown { 1 } else if swap_closed { 2 } else { 0 };
+                if host::swap_overlay_into(state, &mut warning_pixels) {
+                    texture.write(0, 0, bar_w, bar_h, &warning_pixels, bar_w * 4);
+                    warning_ready = true;
+                    draw = true;
+                }
+            }
             if !draw {
                 std::thread::sleep(Duration::from_millis(2));
                 continue;
@@ -197,8 +213,8 @@ fn play(id: &str, title: &str, canvas: &mut Canvas, workers: &net::Workers, spea
                 fps_shown = session.fps();
                 canvas.fps(&mut pass, fps_shown);
             }
-            if swap_shown {
-                canvas.swap_warning(&mut pass, session.top(), swap_hover);
+            if let Some(texture) = warning.as_ref().filter(|_| swap_shown && warning_ready) {
+                canvas.swap_warning(&mut pass, session.top(), texture, swap_hover);
             }
             if let Some(menu) = &menu {
                 menu.draw(canvas, &mut pass, settings);

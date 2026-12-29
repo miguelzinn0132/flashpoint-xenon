@@ -101,6 +101,7 @@ static uint32_t trash_count;
 static struct { VkDeviceMemory memory; Heap heap; } blocks[MAX_BLOCKS];
 static uint32_t block_types;
 static Heap geometry;
+static uint32_t geometry_used; // bytes of it taken
 
 static VkPhysicalDevice physical;
 static VkDevice device;
@@ -252,6 +253,7 @@ static bool share_depth(Texture *t) {
 }
 
 static uint32_t texture_bytes;
+uint32_t gpu_texture_mb(void) { return texture_bytes >> 20; }
 static void free_texture(Texture *t) {
 	texture_bytes -= t->takes;
 	for (int i = 0; i < SAMPLERS; i++)
@@ -289,7 +291,7 @@ static void empty_trash(bool all) {
 			if (kept != i) trash[kept] = *t;
 			kept++;
 		} else if (t->is_mesh) {
-			heap_give(&geometry, t->mesh.vertices, t->mesh.bytes);
+			heap_give(&geometry, t->mesh.vertices, t->mesh.bytes), geometry_used -= t->mesh.bytes;
 		} else {
 			free_texture(&t->texture);
 		}
@@ -577,7 +579,7 @@ U32 import_mesh_create(wasmModuleInstance *i, U32 vertices_at, U32 vertices, U32
 			return 0;
 		}
 	}
-	meshes[next] = (Mesh){offset, offset + vertices * VERTEX_BYTES, bytes, true};
+	meshes[next] = (Mesh){offset, offset + vertices * VERTEX_BYTES, bytes, true}, geometry_used += bytes;
 	copy_words(geometry_map + offset, vertices_at, vertices * 3, true);
 	copy_words(geometry_map + offset + vertices * VERTEX_BYTES, indices_at, indices, false);
 	return next + 1;
@@ -844,9 +846,9 @@ void import_present(wasmModuleInstance *i) {
 	frames++;
 	const double now = now_ms();
 	if (!shown || now - said >= 10000) {
-		host_log("frame %u: %u draws, %u shown in %.1f s; for each, %.1f ms waiting for the GPU, %.1f recording, %.1f submitting; %u holes",
+		host_log("frame %u: %u draws, %u shown in %.1f s; for each, %.1f ms waiting for the GPU, %.1f recording, %.1f submitting; shapes %.1f MB in %u holes",
 			(unsigned)shown, (unsigned)draws, (unsigned)frames, said ? (now - said) / 1000 : 0, waiting / frames, recording / frames, submitting / frames,
-			(unsigned)geometry.count);
+			geometry_used / 1048576.0, (unsigned)geometry.count);
 		host_log("and %.1f pictures written, %u pixels, %u of them by the CPU, %.1f ms; %.1f read back, %u pixels, %.1f ms", (double)writes / frames, (unsigned)(written_pixels / frames), (unsigned)(slow_pixels / frames),
 			writing / frames, (double)reads / frames, (unsigned)(read_pixels / frames), reading / frames);
 		said = now, frames = 0, waiting = recording = submitting = reading = writing = 0;

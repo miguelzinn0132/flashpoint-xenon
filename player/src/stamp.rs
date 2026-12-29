@@ -11,6 +11,7 @@ use ruffle_render::bitmap::{BitmapHandle, BitmapHandleImpl, PixelRegion};
 use std::any::Any;
 use std::cell::{Cell, Ref, RefCell};
 use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
 
 /// What all the copies may take together, in pixels, and the largest picture that gets one: Super House of Dead
 /// Ninjas copies its 3100x1001 level onto its screen each frame, then draws on that with the CPU.
@@ -26,16 +27,23 @@ const READS: u8 = 16;
 const TURNED: u32 = 128 * 128;
 thread_local!(static KEPT: Cell<usize> = const { Cell::new(0) });
 
-/// When the console has less than this many MB free, pictures not drawn for `IDLE` frames give their GPU memory back,
-/// their pixels packed in the game's: Zombotron draws each frame of each animation into one, some 3,500, and shows few.
+/// When the console has less than this many MB free, pictures not drawn for `IDLE` give their GPU memory back, their
+/// pixels packed in the game's: Zombotron draws each frame of each animation into one, some 3,500, and shows few.
+/// Under `SHORT_MB`, those not drawn for `IDLE_SHORT`, and more of them at once: Armor Mayhem makes some 110 pictures
+/// of its whole stage as a mission loads, 188 MB, draws into them, then leaves 74 alone. It does so in one frame that
+/// took 86 s with the swap, so the time is in milliseconds, not frames, and `make_room` packs within a frame too.
 const ROOM_MB: u32 = 100;
-const IDLE: u32 = 600;
-/// The most pixels read back from the GPU a frame to pack, which the console's CPU reads at some 40 MB a second.
+const IDLE: Duration = Duration::from_secs(10);
+const SHORT_MB: u32 = 48;
+const IDLE_SHORT: Duration = Duration::from_secs(3);
+/// The most pixels read back from the GPU a frame to pack, which the console's CPU reads at some 40 MB a second; under
+/// `SHORT_MB`, `PACK_PIXELS_SHORT`, a picture of 800x500 or so.
 const PACK_PIXELS: usize = 48 * 1024;
+const PACK_PIXELS_SHORT: usize = 512 * 1024;
 /// Larger ones aren't packed: the host may keep them at less than their size.
 const PACK_LARGEST: u32 = 1 << 20;
 thread_local! {
-    static FRAME: Cell<u32> = const { Cell::new(0) };
+    static START: Instant = Instant::now();
     static ALL: RefCell<Vec<Weak<Picture>>> = const { RefCell::new(Vec::new()) };
     static NEXT: Cell<usize> = const { Cell::new(0) };
     /// How many are packed, and the words they take.
@@ -48,18 +56,29 @@ pub fn packed() -> (usize, usize) {
     (n, words >> 18)
 }
 
-/// Once a frame was drawn, and the GPU has the numbers of the textures it used: packs some of the pictures no frame
-/// drew for a while, if the console is short of memory.
+/// Milliseconds since the first picture: when each was last drawn or drawn into.
+fn now_ms() -> u32 {
+    START.with(|start| start.elapsed().as_millis() as u32)
+}
+
+/// Once a frame was drawn: packs some of the pictures not drawn for a while, if the console is short of memory.
 pub fn after_frame() {
-    let frame = FRAME.get().wrapping_add(1);
-    FRAME.set(frame);
-    if crate::host::memory_free_mb() >= ROOM_MB {
+    make_room();
+}
+
+/// Packs some of the pictures not drawn for a while, if the console is short of memory: after each frame, and as a
+/// picture is made, for a game that makes many in one long frame.
+pub fn make_room() {
+    let free = crate::host::memory_free_mb();
+    if free >= ROOM_MB {
         return;
     }
+    let (idle, most) = if free < SHORT_MB { (IDLE_SHORT, PACK_PIXELS_SHORT) } else { (IDLE, PACK_PIXELS) };
+    let (now, idle) = (now_ms(), idle.as_millis() as u32);
     ALL.with_borrow_mut(|all| {
         let (mut pixels, mut looked) = (0, 0);
         let mut at = NEXT.get();
-        while pixels < PACK_PIXELS && looked < all.len() {
+        while pixels < most && looked < all.len() {
             if at >= all.len() {
                 at = 0;
             }
@@ -69,7 +88,7 @@ pub fn after_frame() {
                 continue;
             };
             at += 1;
-            if frame.wrapping_sub(p.used.get()) >= IDLE {
+            if now.wrapping_sub(p.used.get()) >= idle {
                 pixels += p.pack();
             }
         }
@@ -164,7 +183,7 @@ pub struct Picture {
     size: (u32, u32),
     /// The pixels, run-length coded, while the GPU's memory went to others: see `after_frame`.
     packed: RefCell<Option<Vec<u32>>>,
-    /// The frame it was last drawn or drawn into in.
+    /// When it was last drawn or drawn into, by `now_ms`.
     used: Cell<u32>,
     copy: RefCell<Option<Copy>>,
     tries: Cell<u8>,
@@ -189,7 +208,7 @@ impl Picture {
             texture: RefCell::new(texture),
             size,
             packed: RefCell::new(None),
-            used: Cell::new(FRAME.get()),
+            used: Cell::new(now_ms()),
             copy: RefCell::new(None),
             tries: Cell::new(0),
             reads: Cell::new(0),
@@ -239,7 +258,7 @@ impl Picture {
     }
     /// The texture, with all that's been drawn, for the GPU to read.
     pub fn texture(&self) -> Ref<'_, Texture> {
-        self.used.set(FRAME.get());
+        self.used.set(now_ms());
         let texture = self.live();
         if let Some(c) = &mut *self.copy.borrow_mut()
             && let Some(r) = c.dirty.take()
@@ -272,7 +291,7 @@ impl Picture {
             && KEPT.get() + size <= MOST
             && self.live().id != 0
         {
-            self.used.set(FRAME.get());
+            self.used.set(now_ms());
             KEPT.set(KEPT.get() + size);
             let mut c = Copy { px: bytemuck::pod_collect_to_vec(&rgba[..size * 4]), dirty: None };
             c.mark(region);
@@ -291,7 +310,7 @@ impl Picture {
                 c.mark(region);
             }
             None => {
-                self.used.set(FRAME.get());
+                self.used.set(now_ms());
                 self.live().write_part(region.x_min, region.y_min, region.width(), region.height(), rgba)
             }
         }

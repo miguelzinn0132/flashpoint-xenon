@@ -18367,7 +18367,7 @@ index 00000000..f905fada
 +    }
 +}
 diff --git a/core/src/display_object.rs b/core/src/display_object.rs
-index f02f5332..1afaa29c 100644
+index f02f5332..ae4c92f0 100644
 --- a/core/src/display_object.rs
 +++ b/core/src/display_object.rs
 @@ -8,7 +8,7 @@ use crate::avm2::{
@@ -18517,7 +18517,67 @@ index f02f5332..1afaa29c 100644
      }
  
      /// Returns the Flash 4 slash-syntax path to this display object, e.g. `/foo/clip`.
-@@ -2509,8 +2565,10 @@ pub trait TDisplayObject<'gc>:
+@@ -1956,12 +2012,40 @@ pub trait TDisplayObject<'gc>:
+         self.base().parent()
+     }
+ 
++    /// Whether it or something inside it may have work in a goto's nested frame (`DisplayObjectFlags::FRAME_WORK`).
++    #[no_dynamic]
++    fn has_frame_work(self) -> bool {
++        self.base().contains_flag(DisplayObjectFlags::FRAME_WORK)
++    }
++
++    /// Notes that it may have work in a goto's nested frame, and so its parents too.
++    #[no_dynamic]
++    fn mark_frame_work(self) {
++        self.base().set_flag(DisplayObjectFlags::FRAME_WORK, true);
++        let mut up = self.parent();
++        while let Some(parent) = up {
++            if parent.has_frame_work() {
++                break;
++            }
++            parent.base().set_flag(DisplayObjectFlags::FRAME_WORK, true);
++            up = parent.parent();
++        }
++    }
++
++    #[no_dynamic]
++    fn clear_frame_work(self) {
++        self.base().set_flag(DisplayObjectFlags::FRAME_WORK, false);
++    }
++
+     /// Set the parent of this display object.
+     #[no_dynamic]
+     fn set_parent(self, context: &mut UpdateContext<'gc>, parent: Option<DisplayObject<'gc>>) {
+         let had_parent = self.parent().is_some();
+         let write = Gc::write(context.gc(), self.base());
+         DisplayObjectBase::set_parent_ignoring_orphan_list(write, parent);
++        if parent.is_some() {
++            self.mark_frame_work();
++        }
+         let parent_removed = had_parent && parent.is_none();
+ 
+         if parent_removed {
+@@ -2496,9 +2580,18 @@ pub trait TDisplayObject<'gc>:
+     /// Run any frame scripts (if they exist and this object needs to run them).
+     fn run_frame_scripts(self, context: &mut UpdateContext<'gc>) {
+         if let Some(container) = self.as_container() {
++            let skip = crate::frame_lifecycle::skipping_quiet();
+             for child in container.iter_render_list() {
++                if skip && !child.has_frame_work() {
++                    continue;
++                }
+                 child.run_frame_scripts(context);
+             }
++            if self.object2().is_some() && !container.iter_render_list().any(|c| c.has_frame_work()) {
++                self.clear_frame_work();
++            }
++        } else if self.object2().is_some() {
++            self.clear_frame_work();
+         }
+     }
+ 
+@@ -2509,8 +2602,10 @@ pub trait TDisplayObject<'gc>:
      fn pre_render(self, _context: &mut RenderContext<'_, 'gc>) {
          let this = self.base();
          this.clear_invalidate_flag();
@@ -18530,7 +18590,7 @@ index f02f5332..1afaa29c 100644
      }
  
      fn render_self(self, _context: &mut RenderContext<'_, 'gc>) {}
-@@ -2847,6 +2905,7 @@ pub trait TDisplayObject<'gc>:
+@@ -2847,6 +2942,7 @@ pub trait TDisplayObject<'gc>:
      /// If this object or any ancestor is marked as cacheAsBitmap, it will invalidate that cache.
      #[no_dynamic]
      fn invalidate_cached_bitmap(self) {
@@ -18538,7 +18598,7 @@ index f02f5332..1afaa29c 100644
          if self.base().invalidate_cached_bitmap() {
              // Don't inform ancestors if we've already done so this frame
              if let Some(parent) = self.parent() {
-@@ -2855,6 +2914,19 @@ pub trait TDisplayObject<'gc>:
+@@ -2855,6 +2951,19 @@ pub trait TDisplayObject<'gc>:
          }
      }
  
@@ -18558,7 +18618,7 @@ index f02f5332..1afaa29c 100644
      /// Retrieve a named property from the AVM1 object.
      ///
      /// This is required as some boolean properties in AVM1 can in fact hold any value.
-@@ -2983,6 +3055,16 @@ impl<'gc> DisplayObject<'gc> {
+@@ -2983,6 +3092,16 @@ impl<'gc> DisplayObject<'gc> {
      }
  }
  
@@ -18575,7 +18635,7 @@ index f02f5332..1afaa29c 100644
  bitflags! {
      /// Bit flags used by `DisplayObject`.
      #[derive(Clone, Copy)]
-@@ -3060,6 +3142,13 @@ bitflags! {
+@@ -3060,11 +3179,23 @@ bitflags! {
          /// `Sprite.constructChildren`).
          const MANUAL_FRAME_CONSTRUCT  = 1 << 16;
  
@@ -18589,6 +18649,16 @@ index f02f5332..1afaa29c 100644
          /// Whether this object is being removed by `removeChild`,
          /// `removeChildAt` or `removeChildren`, which dispatch its removal
          /// events before removing it. Removing it again with these methods in
+         /// the meantime throws an error.
+         const BEING_REMOVED_BY_AVM2   = 1 << 17;
++
++        /// Whether this object, or one inside it, may have work in a goto's nested frame: an object to construct or
++        /// a frame script to run (`frame_lifecycle::skipping_quiet`). Set on it and its parents when it's placed, a
++        /// clip's frame changes or it gets a frame script; cleared once its frame scripts ran with nothing left.
++        const FRAME_WORK              = 1 << 18;
+     }
+ }
+ 
 diff --git a/core/src/display_object/avm2_button.rs b/core/src/display_object/avm2_button.rs
 index 757db654..e974a8a8 100644
 --- a/core/src/display_object/avm2_button.rs
@@ -18840,7 +18910,7 @@ index dcd0578b..bf2c635a 100644
              child.set_clip_depth(0);
              prev_child.set_depth(prev_depth);
 diff --git a/core/src/display_object/graphic.rs b/core/src/display_object/graphic.rs
-index 63694f87..2de4a2e5 100644
+index 63694f87..3628faf1 100644
 --- a/core/src/display_object/graphic.rs
 +++ b/core/src/display_object/graphic.rs
 @@ -7,7 +7,7 @@ use crate::context::{RenderContext, UpdateContext};
@@ -18905,7 +18975,21 @@ index 63694f87..2de4a2e5 100644
              movie: *context.root_swf,
              scaled_handle: RefCell::new(TessellationCache::new()),
          };
-@@ -150,7 +160,7 @@ impl<'gc> Graphic<'gc> {
+@@ -139,8 +149,11 @@ impl<'gc> Graphic<'gc> {
+         {
+             let mut cache = shared.scaled_handle.borrow_mut();
+             if let Some(handle) = cache.find_near_and_touch(current_scale) {
+-                // Found a cached handle at a similar scale; reuse it.
+-                return handle;
++                // Found a cached handle at a similar scale; reuse it, unless the backend let it go.
++                if context.renderer.shape_kept(&handle) {
++                    return handle;
++                }
++                cache.forget(&handle);
+             }
+         }
+ 
+@@ -150,7 +163,7 @@ impl<'gc> Graphic<'gc> {
              .library_for_movie(shared.movie)
              .expect("Graphic's movie has a library");
          let new_handle = context.renderer.register_shape_with_scale(
@@ -18914,7 +18998,7 @@ index 63694f87..2de4a2e5 100644
              &MovieLibrarySource { library },
              current_scale,
          );
-@@ -248,7 +258,7 @@ impl<'gc> TDisplayObject<'gc> for Graphic<'gc> {
+@@ -248,7 +261,7 @@ impl<'gc> TDisplayObject<'gc> for Graphic<'gc> {
  
          if let Some(drawing) = self.0.drawing.get() {
              drawing.borrow().render(context);
@@ -18923,7 +19007,7 @@ index 63694f87..2de4a2e5 100644
              let transform = context.transform_stack.transform();
  
              // Calculate the current scale from the transform, to determine if
-@@ -283,8 +293,9 @@ impl<'gc> TDisplayObject<'gc> for Graphic<'gc> {
+@@ -283,8 +296,9 @@ impl<'gc> TDisplayObject<'gc> for Graphic<'gc> {
                      return true;
                  }
              } else {
@@ -18935,7 +19019,7 @@ index 63694f87..2de4a2e5 100644
              }
          }
  
-@@ -326,14 +337,21 @@ impl<'gc> TDisplayObject<'gc> for Graphic<'gc> {
+@@ -326,14 +340,21 @@ impl<'gc> TDisplayObject<'gc> for Graphic<'gc> {
  }
  
  /// Data shared between all instances of a Graphic.
@@ -18958,7 +19042,7 @@ index 63694f87..2de4a2e5 100644
  
      #[collect(require_static)]
      shape_bounds: Rectangle<Twips>,
-@@ -344,3 +362,22 @@ struct GraphicShared<'gc> {
+@@ -344,3 +365,22 @@ struct GraphicShared<'gc> {
      #[collect(require_static)]
      scaled_handle: RefCell<TessellationCache>,
  }
@@ -18981,8 +19065,24 @@ index 63694f87..2de4a2e5 100644
 +        }))
 +    }
 +}
+diff --git a/core/src/display_object/loader_display.rs b/core/src/display_object/loader_display.rs
+index 449bed8a..1a1497e7 100644
+--- a/core/src/display_object/loader_display.rs
++++ b/core/src/display_object/loader_display.rs
+@@ -109,7 +109,11 @@ impl<'gc> TDisplayObject<'gc> for LoaderDisplay<'gc> {
+     }
+ 
+     fn construct_frame(self, context: &mut UpdateContext<'gc>) {
++        let skip = crate::frame_lifecycle::skipping_quiet();
+         for child in self.iter_render_list() {
++            if skip && !child.has_frame_work() {
++                continue;
++            }
+             child.construct_frame(context);
+         }
+     }
 diff --git a/core/src/display_object/movie_clip.rs b/core/src/display_object/movie_clip.rs
-index 87da280c..1d395890 100644
+index 87da280c..85141db8 100644
 --- a/core/src/display_object/movie_clip.rs
 +++ b/core/src/display_object/movie_clip.rs
 @@ -4,7 +4,7 @@ use crate::avm1::Avm1;
@@ -19067,7 +19167,88 @@ index 87da280c..1d395890 100644
      pub fn downgrade(self) -> MovieClipWeak<'gc> {
          MovieClipWeak(Gc::downgrade(self.0))
      }
-@@ -2687,6 +2710,24 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
+@@ -848,6 +871,9 @@ impl<'gc> MovieClip<'gc> {
+ 
+     pub fn set_has_pending_script(self, value: bool) {
+         self.0.has_pending_script.set(value);
++        if value {
++            self.mark_frame_work();
++        }
+     }
+ 
+     pub fn last_queued_script_frame(self) -> Option<FrameNumber> {
+@@ -856,6 +882,9 @@ impl<'gc> MovieClip<'gc> {
+ 
+     pub fn set_last_queued_script_frame(self, frame: Option<FrameNumber>) {
+         self.0.last_queued_script_frame.set(frame);
++        if frame.is_none() {
++            self.mark_frame_work();
++        }
+     }
+ 
+     pub fn set_programmatically_played(self) {
+@@ -924,6 +953,7 @@ impl<'gc> MovieClip<'gc> {
+     /// This is treated as an 'explicit' goto: frame scripts and other frame
+     /// lifecycle events will be retriggered.
+     pub fn goto_frame(self, context: &mut UpdateContext<'gc>, goto_info: GotoInfo) {
++        self.mark_frame_work();
+         // Clamp frame number in bounds.
+         let goto_info = GotoInfo {
+             frame: goto_info.frame.max(1),
+@@ -1180,6 +1210,7 @@ impl<'gc> MovieClip<'gc> {
+     /// This sets the current frame of this MovieClip to a given number.
+     pub fn set_current_frame(self, current_frame: FrameNumber) {
+         self.0.current_frame.set(current_frame);
++        self.mark_frame_work();
+     }
+ 
+     /// The amount of frames loaded in this movieclip.
+@@ -1519,6 +1550,7 @@ impl<'gc> MovieClip<'gc> {
+         }
+ 
+         self.0.queued_script_frame.set(self.0.current_frame.get());
++        self.mark_frame_work();
+         if self.last_queued_script_frame() != Some(self.0.current_frame.get()) {
+             // We explicitly clear this variable since AS3 may later GOTO back
+             // to the already-ran frame. Since the frame number *has* changed
+@@ -2638,7 +2670,11 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
+                 let running_construct_frame = self
+                     .0
+                     .contains_flag(MovieClipFlags::RUNNING_CONSTRUCT_FRAME);
++                let skip = crate::frame_lifecycle::skipping_quiet();
+                 for child in self.iter_render_list() {
++                    if skip && !child.has_frame_work() {
++                        continue;
++                    }
+                     // Under some conditions, we won't run `construct_frame` on
+                     // a not-yet-constructed child
+                     if child.object2().is_none() {
+@@ -2675,9 +2711,24 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
+     fn run_frame_scripts(self, context: &mut UpdateContext<'gc>) {
+         self.run_local_frame_scripts(context);
+ 
++        let skip = crate::frame_lifecycle::skipping_quiet();
+         for child in self.iter_render_list() {
++            if skip && !child.has_frame_work() {
++                continue;
++            }
+             child.run_frame_scripts(context);
+         }
++        // Nothing left: constructed, no frame script still to run, no goto waiting, and nothing inside with work.
++        let fresh_script = self.has_pending_script()
++            && self.last_queued_script_frame() != Some(self.0.queued_script_frame.get());
++        if self.0.object2.get().is_some()
++            && !fresh_script
++            && !self.is_executing_avm2_frame_script()
++            && self.0.queued_goto.get().is_none()
++            && !self.iter_render_list().any(|c| c.has_frame_work())
++        {
++            self.clear_frame_work();
++        }
+     }
+ 
+     fn render_self(self, context: &mut RenderContext<'_, 'gc>) {
+@@ -2687,6 +2738,24 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
          self.render_children(context);
      }
  
@@ -19092,7 +19273,7 @@ index 87da280c..1d395890 100644
      fn self_bounds(self, mode: BoundsMode) -> Rectangle<Twips> {
          let include_strokes = mode.includes_strokes();
  
-@@ -3155,9 +3196,10 @@ impl<'gc> TInteractiveObject<'gc> for MovieClip<'gc> {
+@@ -3155,9 +3224,10 @@ impl<'gc> TInteractiveObject<'gc> for MovieClip<'gc> {
  
          if self.visible() {
              let this: InteractiveObject<'gc> = self.into();
@@ -19105,7 +19286,7 @@ index 87da280c..1d395890 100644
  
              if let Some(masker) = self.masker()
                  && !masker.hit_test_shape(context, point, HitTestOptions::empty())
-@@ -3278,8 +3320,10 @@ impl<'gc> TInteractiveObject<'gc> for MovieClip<'gc> {
+@@ -3278,8 +3348,10 @@ impl<'gc> TInteractiveObject<'gc> for MovieClip<'gc> {
              }
  
              // Check drawing, because this selects the current clip, it must have mouse enabled
@@ -19118,7 +19299,7 @@ index 87da280c..1d395890 100644
                  && drawing.hit_test(local_matrix * point, &local_matrix)
              {
                  return if self.mouse_enabled() {
-@@ -3568,9 +3612,10 @@ impl<'gc, 'a> MovieClipShared<'gc> {
+@@ -3568,9 +3640,10 @@ impl<'gc, 'a> MovieClipShared<'gc> {
          reader: &mut SwfStream<'a>,
          version: u8,
      ) -> Result<(), Error> {
@@ -19130,7 +19311,7 @@ index 87da280c..1d395890 100644
          self.library_mut(context)
              .register_character(id, Character::Graphic(graphic));
          Ok(())
-@@ -4777,7 +4822,7 @@ impl<'gc> MovieClipShared<'gc> {
+@@ -4777,7 +4850,7 @@ impl<'gc> MovieClipShared<'gc> {
          let tags = write.eager_tags.remove(&frame);
          // Optimization: free memory when the last tag is removed.
          if tags.is_some() && write.eager_tags.is_empty() {
@@ -19140,7 +19321,7 @@ index 87da280c..1d395890 100644
          tags
      }
 diff --git a/core/src/display_object/stage.rs b/core/src/display_object/stage.rs
-index cd57f4d1..ee259116 100644
+index cd57f4d1..ea626455 100644
 --- a/core/src/display_object/stage.rs
 +++ b/core/src/display_object/stage.rs
 @@ -465,6 +465,11 @@ impl<'gc> Stage<'gc> {
@@ -19154,6 +19335,18 @@ index cd57f4d1..ee259116 100644
 +
      pub fn show_menu(self) -> bool {
          self.0.show_menu.get()
+     }
+@@ -869,7 +874,11 @@ impl<'gc> TDisplayObject<'gc> for Stage<'gc> {
+     }
+ 
+     fn construct_frame(self, context: &mut UpdateContext<'gc>) {
++        let skip = crate::frame_lifecycle::skipping_quiet();
+         for child in self.iter_render_list() {
++            if skip && !child.has_frame_work() {
++                continue;
++            }
+             child.construct_frame(context);
+         }
      }
 diff --git a/core/src/external.rs b/core/src/external.rs
 index 071f1e73..e3d03d82 100644
@@ -19177,6 +19370,41 @@ index 071f1e73..e3d03d82 100644
              Value::String(value) => Avm2Value::String(AvmString::new_utf8(context.gc(), value)),
              Value::Object(values) => {
                  let obj = Avm2ScriptObject::new_object(context);
+diff --git a/core/src/frame_lifecycle.rs b/core/src/frame_lifecycle.rs
+index 560f0c77..8e16df99 100644
+--- a/core/src/frame_lifecycle.rs
++++ b/core/src/frame_lifecycle.rs
+@@ -113,6 +113,14 @@ pub fn run_all_phases_avm2(context: &mut UpdateContext<'_>) {
+     *context.frame_phase = FramePhase::Idle;
+ }
+ 
++thread_local!(static SKIPPING_QUIET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
++
++/// Whether the frame passes may pass over objects with no work in them (`DisplayObject::has_frame_work`): in a
++/// goto's nested frame they do, since a game that steps clips with gotos runs one for each, over the whole stage.
++pub fn skipping_quiet() -> bool {
++    SKIPPING_QUIET.with(|c| c.get())
++}
++
+ /// Like `run_all_phases_avm2`, but specialized for the "nested frame" triggered
+ /// by a goto. This is different enough to not be worth combining into a single
+ /// method with extra parameters.
+@@ -136,6 +144,7 @@ pub fn run_inner_goto_frame<'gc>(
+ 
+     let stage = context.stage;
+     let old_phase = *context.frame_phase;
++    let was_skipping = SKIPPING_QUIET.with(|c| c.replace(true));
+ 
+     // When performing goto, frame scripts behave the same as when entering a new frame
+     // so no separate cleanup is performed on ones registered during frame script phase.
+@@ -163,6 +172,7 @@ pub fn run_inner_goto_frame<'gc>(
+     for child in removed_frame_scripts {
+         child.run_frame_scripts(context);
+     }
++    SKIPPING_QUIET.with(|c| c.set(was_skipping));
+ 
+     *context.frame_phase = FramePhase::Exit;
+     broadcast_frame_exited(context);
 diff --git a/core/src/host_f64.rs b/core/src/host_f64.rs
 new file mode 100644
 index 00000000..f34c56ca
@@ -19466,21 +19694,23 @@ index c4b25cbb..a09441f4 100644
              && url.scheme() == "file"
          {
 diff --git a/core/src/player.rs b/core/src/player.rs
-index 2ff44500..eed90f7f 100644
+index 2ff44500..21ee8a17 100644
 --- a/core/src/player.rs
 +++ b/core/src/player.rs
-@@ -340,6 +340,10 @@ pub struct Player {
+@@ -340,6 +340,12 @@ pub struct Player {
      run_state: RunState,
      needs_render: bool,
  
 +    /// Whether a frame ran since the mouse's object was last looked for. Looking is slow, and little but a
 +    /// frame changes what an idle mouse is over.
 +    mouse_pick_due: bool,
++    /// The collector's steps held (`hold_collection`).
++    collection_held: bool,
 +
      renderer: Box<dyn RenderBackend>,
      audio: Box<dyn AudioBackend>,
      navigator: Box<dyn NavigatorBackend>,
-@@ -1176,11 +1180,14 @@ impl Player {
+@@ -1176,11 +1182,14 @@ impl Player {
                      ],
                  );
  
@@ -19495,7 +19725,7 @@ index 2ff44500..eed90f7f 100644
                      .unwrap_or_else(|| activation.context.stage.into());
  
                  if target_object.movie().is_action_script_3() {
-@@ -1526,7 +1533,14 @@ impl Player {
+@@ -1526,7 +1535,14 @@ impl Player {
                  && changed_mouse_buttons.is_empty()
                  && context.mouse_data.hovered.is_some();
  
@@ -19511,7 +19741,7 @@ index 2ff44500..eed90f7f 100644
                  run_mouse_pick(context, true)
              } else {
                  None
-@@ -2008,6 +2022,7 @@ impl Player {
+@@ -2008,6 +2024,7 @@ impl Player {
  
      #[instrument(level = "debug", skip_all)]
      pub fn run_frame(&mut self) {
@@ -19519,7 +19749,7 @@ index 2ff44500..eed90f7f 100644
          let frame_time = self.frame_time(750_000_000.0);
          let frame_time = Duration::from_nanos(frame_time as u64);
          let (mut execution_limit, may_execute_while_streaming) = match self.load_behavior {
-@@ -2027,6 +2042,7 @@ impl Player {
+@@ -2027,6 +2044,7 @@ impl Player {
              return;
          }
  
@@ -19527,7 +19757,7 @@ index 2ff44500..eed90f7f 100644
          self.update(|context| {
              // TODO: Is this order correct?
              run_all_phases_avm2(context);
-@@ -2419,7 +2435,9 @@ impl Player {
+@@ -2419,14 +2437,38 @@ impl Player {
          self.mutate_with_update_context(|context| {
              Self::update_drag(context);
          });
@@ -19536,15 +19766,25 @@ index 2ff44500..eed90f7f 100644
 +            self.update_mouse_state(EnumSet::empty(), false, &mut false);
 +        }
  
-         // GC
-         self.gc_arena.borrow_mut().collect_debt();
-@@ -2427,6 +2445,20 @@ impl Player {
+-        // GC
+-        self.gc_arena.borrow_mut().collect_debt();
++        // GC, unless it's held (`hold_collection`).
++        if !self.collection_held {
++            self.gc_arena.borrow_mut().collect_debt();
++        }
+ 
          rval
      }
  
 +    /// Drops what nothing uses any more, now. The arena goes by its own memory, not by the renderer's.
 +    pub fn collect_garbage(&mut self) {
 +        self.gc_arena.borrow_mut().finish_cycle();
++    }
++    /// Holds the collector's steps at the end of each frame, or lets them go again. The console holds them while some of
++    /// the game's memory is in its swap file: a step reads objects all over the memory, and each one in the file came back
++    /// by sending another out, for minutes (Bloons TD 5's map pages).
++    pub fn hold_collection(&mut self, held: bool) {
++        self.collection_held = held;
 +    }
 +    /// The collector's usual pace, for a game near the end of its memory: the one set at the start lets a third more
 +    /// pile up for speed.
@@ -19559,15 +19799,16 @@ index 2ff44500..eed90f7f 100644
      pub fn flush_shared_objects(&mut self) {
          self.update(|context| {
              if let Some(mut avm1_activation) =
-@@ -3127,6 +3159,7 @@ impl PlayerBuilder {
+@@ -3127,6 +3169,8 @@ impl PlayerBuilder {
                      RunState::Suspended
                  },
                  needs_render: true,
 +                mouse_pick_due: true,
++                collection_held: false,
                  self_reference: self_ref.clone(),
                  load_behavior: self.load_behavior,
                  spoofed_url: self.spoofed_url.clone(),
-@@ -3154,6 +3187,17 @@ impl PlayerBuilder {
+@@ -3154,6 +3198,17 @@ impl PlayerBuilder {
          // Finalize configuration and load the movie.
          let mut player_lock = player.lock().unwrap();
  
@@ -19753,6 +19994,49 @@ index 3871adca..57529757 100644
                      _ => PlayerType::StandAlone,
                  }
              }
+diff --git a/core/src/tessellation_cache.rs b/core/src/tessellation_cache.rs
+index cacd8538..db043db5 100644
+--- a/core/src/tessellation_cache.rs
++++ b/core/src/tessellation_cache.rs
+@@ -83,6 +83,21 @@ impl TessellationCache {
+         self.entries[self.len - 1] = Some((scale, handle));
+     }
+ 
++    /// Removes the entry of this handle, which the backend let go of.
++    pub(crate) fn forget(&mut self, handle: &ShapeHandle) {
++        let Some(index) = self.entries[..self.len]
++            .iter()
++            .position(|e| e.as_ref().is_some_and(|(_, h)| std::sync::Arc::ptr_eq(&h.0, &handle.0)))
++        else {
++            return;
++        };
++        for i in index + 1..self.len {
++            self.entries[i - 1] = self.entries[i].take();
++        }
++        self.len -= 1;
++        self.entries[self.len] = None;
++    }
++
+     /// Returns the number of cached entries currently stored in the cache.
+     pub(crate) fn len(&self) -> usize {
+         self.len
+diff --git a/render/src/backend.rs b/render/src/backend.rs
+index 14581c37..12c57902 100644
+--- a/render/src/backend.rs
++++ b/render/src/backend.rs
+@@ -46,6 +46,12 @@ pub trait RenderBackend: Any {
+         self.register_shape(shape, bitmap_source)
+     }
+ 
++    /// Whether a shape from `register_shape_with_scale` is still kept, asked before each use of it again. Asking makes
++    /// it one the backend may let go of when short of room: it's registered again then.
++    fn shape_kept(&mut self, _shape: &ShapeHandle) -> bool {
++        true
++    }
++
+     fn render_offscreen(
+         &mut self,
+         handle: BitmapHandle,
 diff --git a/render/src/matrix.rs b/render/src/matrix.rs
 index 5475d6ef..8b4df6ef 100644
 --- a/render/src/matrix.rs

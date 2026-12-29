@@ -84,13 +84,18 @@ struct Part {
 }
 struct Shape {
     mesh: Mesh,
+    /// Its mesh's bytes; the frame it was last asked for in (`shape_kept`), or made in; whether Ruffle can make it
+    /// again, so the mesh may be let go of when there's no room for another (`make_room_for_shapes`).
+    bytes: u32,
+    used: Cell<u32>,
+    remade: bool,
     parts: Vec<Part>,
     /// A small one all of solid colour keeps its triangles, to be filled into a picture on the CPU.
     solid: Option<stamp::Solid>,
 }
 impl std::fmt::Debug for Shape {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Shape({}, {} parts)", self.mesh.id, self.parts.len())
+        write!(f, "Shape({}, {} parts)", self.mesh.id(), self.parts.len())
     }
 }
 impl ShapeHandleImpl for Shape {}
@@ -151,6 +156,10 @@ pub struct XenonRenderer {
     quality: SharedQuality,
     /// For tests, --check-stamps: whether what the CPU draws is drawn by the GPU too, and compared.
     check_stamps: bool,
+    /// The shapes made, and frames submitted: the host's room for shapes is 24 MB, and Ruffle keeps each shape a game
+    /// drew (Bloons TD 5's tracks filled it, white).
+    shapes: Vec<std::sync::Weak<Shape>>,
+    frames: u32,
 }
 /// The player's quality for this game, if they chose one: the game's own is passed over then.
 pub type SharedQuality = Rc<Cell<Option<StageQuality>>>;
@@ -172,7 +181,92 @@ impl XenonRenderer {
             frame,
             quality,
             check_stamps: std::env::args().any(|a| a == "--check-stamps"),
+            shapes: Vec::new(),
+            frames: 0,
         }
+    }
+    fn make_shape(&mut self, shape: DistilledShape, bitmap_source: &dyn BitmapSource, scale: f32, remade: bool) -> ShapeHandle {
+        let drawn = self.tessellator.tessellate_shape_with_scale(shape, bitmap_source, scale);
+        let (mut vertices, mut indices, mut parts) = (Vec::new(), Vec::new(), Vec::new());
+        let mut solid = Some(stamp::Solid::new());
+        for d in drawn.draws {
+            if d.indices.is_empty() {
+                continue;
+            }
+            let (base, first) = (vertices.len() as u32, indices.len() as u32);
+            vertices.extend(d.vertices.iter().map(|v| {
+                let c = v.color;
+                [v.x.to_bits(), v.y.to_bits(), u32::from_le_bytes([c.r, c.g, c.b, c.a])]
+            }));
+            indices.extend(d.indices.iter().map(|i| i + base));
+            let fill = match d.draw_type {
+                DrawType::Color => Fill::Color,
+                DrawType::Gradient { matrix, gradient } => {
+                    let g = &drawn.gradients[gradient];
+                    let kind = match g.gradient_type {
+                        GradientType::Linear => 0.0,
+                        GradientType::Radial => 1.0,
+                        GradientType::Focal => 2.0,
+                    };
+                    let spread = match g.repeat_mode {
+                        swf::GradientSpread::Pad => 0.0,
+                        swf::GradientSpread::Repeat => 1.0,
+                        swf::GradientSpread::Reflect => 2.0,
+                    };
+                    let row = Gradients::add(&self.gradients, &gradient_colors(g));
+                    Fill::Gradient { row, uv: uv_of(&matrix), kind: [kind, spread, if kind == 2.0 { g.focal_point.to_f32().clamp(-0.98, 0.98) } else { 0.0 }] }
+                }
+                DrawType::Bitmap(b) => Fill::Bitmap {
+                    handle: bitmap_source.bitmap_handle(b.bitmap_id, self),
+                    uv: uv_of(&b.matrix),
+                    sampler: if b.is_smoothed { SMOOTH } else { 0 } | if b.is_repeating { REPEAT } else { 0 },
+                },
+            };
+            let corners: Vec<(f32, f32)> = d.vertices.iter().map(|v| (v.x, v.y)).collect();
+            let rectangle = stamp::rectangle(&corners, &d.indices);
+            if let Some(s) = &mut solid {
+                if matches!(fill, Fill::Color) && s.indices.len() + d.indices.len() <= stamp::SOLID_CORNERS {
+                    let base = s.points.len() as u32;
+                    s.points.extend(&corners);
+                    s.colors.extend(d.vertices.iter().map(|v| [v.color.r, v.color.g, v.color.b, v.color.a]));
+                    s.indices.extend(d.indices.iter().map(|i| i + base));
+                } else {
+                    solid = None;
+                }
+            }
+            parts.push(Part { rectangle, fill, first, count: d.indices.len() as u32, mask_count: d.mask_index_count });
+        }
+        let mut mesh = if indices.is_empty() { Mesh::none() } else { Mesh::new(&vertices, &indices) };
+        let bytes = (vertices.len() * 12 + indices.len() * 4) as u32;
+        while mesh.id() == 0 && !indices.is_empty() && self.make_room_for_shapes(bytes) {
+            mesh = Mesh::new(&vertices, &indices);
+        }
+        let solid = solid.and_then(stamp::Solid::kept);
+        #[expect(clippy::arc_with_non_send_sync, reason = "Ruffle's handles are Arcs")]
+        let shape = Arc::new(Shape { mesh, bytes, used: Cell::new(self.frames), remade, parts, solid });
+        self.shapes.push(Arc::downgrade(&shape));
+        ShapeHandle(shape)
+    }
+    /// Lets go of the meshes of shapes Ruffle can make again, those asked for longest ago first and none asked for
+    /// this frame, until `bytes` and a quarter of the room are free of them; whether any was.
+    fn make_room_for_shapes(&mut self, bytes: u32) -> bool {
+        self.shapes.retain(|s| s.strong_count() > 0);
+        let mut old: Vec<_> = self.shapes.iter().filter_map(|s| s.upgrade())
+            .filter(|s| s.remade && s.mesh.id() != 0 && s.used.get() < self.frames).collect();
+        old.sort_by_key(|s| s.used.get());
+        let (want, mut freed, mut count) = (bytes.max(6 << 20), 0u32, 0);
+        for s in old {
+            if freed >= want {
+                break;
+            }
+            s.mesh.release();
+            freed += s.bytes;
+            count += 1;
+        }
+        if count > 0 {
+            eprintln!("no room for a shape: let go of {count}, {:.1} MB, to be made again if shown", freed as f32 / 1048576.0);
+        }
+        count > 0
     }
     fn check(&mut self, target: &Picture, before: &[u8], commands: CommandList) {
         let (w, h) = target.size();
@@ -541,63 +635,16 @@ impl RenderBackend for XenonRenderer {
         self.size = dimensions;
     }
     fn register_shape(&mut self, shape: DistilledShape, bitmap_source: &dyn BitmapSource) -> ShapeHandle {
-        self.register_shape_with_scale(shape, bitmap_source, 1.0)
+        self.make_shape(shape, bitmap_source, 1.0, false)
     }
+    /// Only Ruffle's graphics register this way, which make a shape again when it was let go of (`shape_kept`).
     fn register_shape_with_scale(&mut self, shape: DistilledShape, bitmap_source: &dyn BitmapSource, scale: f32) -> ShapeHandle {
-        let drawn = self.tessellator.tessellate_shape_with_scale(shape, bitmap_source, scale);
-        let (mut vertices, mut indices, mut parts) = (Vec::new(), Vec::new(), Vec::new());
-        let mut solid = Some(stamp::Solid::new());
-        for d in drawn.draws {
-            if d.indices.is_empty() {
-                continue;
-            }
-            let (base, first) = (vertices.len() as u32, indices.len() as u32);
-            vertices.extend(d.vertices.iter().map(|v| {
-                let c = v.color;
-                [v.x.to_bits(), v.y.to_bits(), u32::from_le_bytes([c.r, c.g, c.b, c.a])]
-            }));
-            indices.extend(d.indices.iter().map(|i| i + base));
-            let fill = match d.draw_type {
-                DrawType::Color => Fill::Color,
-                DrawType::Gradient { matrix, gradient } => {
-                    let g = &drawn.gradients[gradient];
-                    let kind = match g.gradient_type {
-                        GradientType::Linear => 0.0,
-                        GradientType::Radial => 1.0,
-                        GradientType::Focal => 2.0,
-                    };
-                    let spread = match g.repeat_mode {
-                        swf::GradientSpread::Pad => 0.0,
-                        swf::GradientSpread::Repeat => 1.0,
-                        swf::GradientSpread::Reflect => 2.0,
-                    };
-                    let row = Gradients::add(&self.gradients, &gradient_colors(g));
-                    Fill::Gradient { row, uv: uv_of(&matrix), kind: [kind, spread, if kind == 2.0 { g.focal_point.to_f32().clamp(-0.98, 0.98) } else { 0.0 }] }
-                }
-                DrawType::Bitmap(b) => Fill::Bitmap {
-                    handle: bitmap_source.bitmap_handle(b.bitmap_id, self),
-                    uv: uv_of(&b.matrix),
-                    sampler: if b.is_smoothed { SMOOTH } else { 0 } | if b.is_repeating { REPEAT } else { 0 },
-                },
-            };
-            let corners: Vec<(f32, f32)> = d.vertices.iter().map(|v| (v.x, v.y)).collect();
-            let rectangle = stamp::rectangle(&corners, &d.indices);
-            if let Some(s) = &mut solid {
-                if matches!(fill, Fill::Color) && s.indices.len() + d.indices.len() <= stamp::SOLID_CORNERS {
-                    let base = s.points.len() as u32;
-                    s.points.extend(&corners);
-                    s.colors.extend(d.vertices.iter().map(|v| [v.color.r, v.color.g, v.color.b, v.color.a]));
-                    s.indices.extend(d.indices.iter().map(|i| i + base));
-                } else {
-                    solid = None;
-                }
-            }
-            parts.push(Part { rectangle, fill, first, count: d.indices.len() as u32, mask_count: d.mask_index_count });
-        }
-        let mesh = if indices.is_empty() { Mesh { id: 0 } } else { Mesh::new(&vertices, &indices) };
-        #[expect(clippy::arc_with_non_send_sync, reason = "Ruffle's handles are Arcs")]
-        let solid = solid.and_then(stamp::Solid::kept);
-        ShapeHandle(Arc::new(Shape { mesh, parts, solid }))
+        self.make_shape(shape, bitmap_source, scale, true)
+    }
+    fn shape_kept(&mut self, shape: &ShapeHandle) -> bool {
+        let Some(s) = (&*shape.0 as &dyn Any).downcast_ref::<Shape>() else { return true };
+        s.used.set(self.frames);
+        s.mesh.id() != 0 || s.parts.is_empty()
     }
     fn render_offscreen(&mut self, handle: BitmapHandle, commands: CommandList, _quality: StageQuality, bounds: PixelRegion) -> Option<Box<dyn SyncHandle>> {
         let target = picture(&handle)?;
@@ -636,6 +683,7 @@ impl RenderBackend for XenonRenderer {
         Some(Box::new(Read { handle, region: bounds }))
     }
     fn submit_frame(&mut self, clear: Color, commands: CommandList, cache_entries: Vec<BitmapCacheEntry>) {
+        self.frames += 1;
         let mut before = Vec::new();
         for entry in cache_entries {
             let Some((id, w, h)) = picture(&entry.handle).map(Picture::target).map(|t| (t.id, t.w as f32, t.h as f32)) else { continue };
@@ -649,12 +697,14 @@ impl RenderBackend for XenonRenderer {
     }
     fn create_empty_texture(&mut self, width: NonZeroU32, height: NonZeroU32) -> Result<BitmapHandle, Error> {
         let (w, h) = (width.get(), height.get());
+        stamp::make_room();
         let texture = Texture::new(w, h);
         // Without room on the GPU it waits packed, for when there is.
         Ok(if texture.id == 0 { Picture::waiting(w, h, &[0]) } else { Picture::uniform(texture, 0) }.handle())
     }
     fn register_bitmap(&mut self, bitmap: Bitmap<'_>) -> Result<BitmapHandle, Error> {
         let bitmap = bitmap.to_rgba();
+        stamp::make_room();
         let texture = Texture::with_pixels(bitmap.width(), bitmap.height(), bitmap.data());
         // A new BitmapData is all one colour, which its copy on the CPU can start from.
         let mut pixels = bitmap.data().chunks_exact(4);

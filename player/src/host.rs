@@ -7,7 +7,9 @@ unsafe extern "C" {
     safe fn swapped_mb() -> u32;
     safe fn swap_ready() -> u32;
     safe fn swap_set(on: u32) -> u32;
+    safe fn swap_bring_back(mb: u32) -> u32;
     fn swap_banner(rgba: *const u8, w: u32, h: u32, x: u32, y: u32);
+    fn swap_overlay(state: u32, to: *mut u8) -> u32;
     fn pad_read(index: u32, to: *mut i32) -> u32;
     fn audio_queue(samples: *const f32, frames: u32);
     safe fn texture_create(w: u32, h: u32) -> u32;
@@ -64,7 +66,12 @@ pub struct Pad {
     pub right: (f32, f32),
     pub triggers: (f32, f32),
     pub buttons: u32,
+    /// Where on the screen to put the pointer, from a PC test's controller (host/platform_linux.c's FPX_PAD scripts):
+    /// buttons with POINT_AT set, and the left stick's numbers as pixels. A real controller's buttons never have that
+    /// bit.
+    pub point_at: Option<(f32, f32)>,
 }
+pub const POINT_AT: u32 = 1 << 31;
 pub mod button {
     pub const A: u32 = 1;
     pub const B: u32 = 1 << 1;
@@ -115,11 +122,13 @@ pub fn read_pads() -> Pads {
             continue;
         }
         let pad = &mut pads.each[index];
+        let point_at = (state[6] as u32 & POINT_AT != 0).then(|| (state[0] as f32, state[1] as f32));
         *pad = Pad {
-            left: stick(state[0], state[1]),
+            left: if point_at.is_some() { (0.0, 0.0) } else { stick(state[0], state[1]) },
             right: stick(state[2], state[3]),
             triggers: (state[4] as f32 / 32767.0, state[5] as f32 / 32767.0),
-            buttons: state[6] as u32,
+            buttons: state[6] as u32 & !POINT_AT,
+            point_at,
         };
         if pad.triggers.0 > 0.4 {
             pad.buttons |= button::LT;
@@ -171,10 +180,18 @@ pub fn memory_free_mb() -> u32 {
 pub fn memory_swapped_mb() -> u32 {
     swapped_mb()
 }
-/// The swap warning as it's drawn over the frame on screen when pages go out, premultiplied RGBA, `w` by `h`, at x, y.
+/// The swap warning's fixed parts and its digits (`ui::Canvas::swap_bar`), premultiplied RGBA, `w` by `h`, and where it
+/// goes, x, y.
 pub fn set_swap_banner(rgba: &[u8], w: u32, h: u32, x: u32, y: u32) {
     assert!(rgba.len() >= (w * h * 4) as usize, "a banner past its pixels");
     unsafe { swap_banner(rgba.as_ptr(), w, h, x, y) }
+}
+/// The swap warning as the host has it now, with its turning sign and meter, if it changed since: `state` 1 while the
+/// player shows it, 2 once closed, 0 otherwise (the host draws it over the frame on screen too while the game is stuck).
+pub fn swap_overlay_into(state: u32, to: &mut [u8]) -> bool {
+    let (w, h) = (crate::ui::SWAP_BAR.0 as usize, crate::ui::SWAP_BAR.1 as usize);
+    assert!(to.len() >= w * h * 4, "a swap warning past its pixels");
+    unsafe { swap_overlay(state, to.as_mut_ptr()) != 0 }
 }
 /// Whether there's a swap file on the console's drive for the game's memory, and it's on.
 pub fn memory_swap_ready() -> bool {
@@ -184,6 +201,10 @@ static SWAP_THERE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 /// Turns the swap on or off, as the graphics options have it.
 pub fn set_swap(on: bool) {
     SWAP_THERE.store(swap_set(on as u32) != 0, std::sync::atomic::Ordering::Relaxed);
+}
+/// Brings up to `mb` MB back from the swap file where there's room for them, sending none out; the MB still in it.
+pub fn memory_bring_back(mb: u32) -> u32 {
+    swap_bring_back(mb)
 }
 /// Whether there's a swap to turn on or off: on the console, with xsdk-edge's.
 pub fn swap_there() -> bool {
@@ -279,21 +300,33 @@ impl Drop for Texture {
 }
 
 /// Vertices of x, y and a colour's four bytes, with triangles of them.
+/// 0 for none: empty, no room for it, or let go of.
 #[derive(Debug)]
 pub struct Mesh {
-    pub id: u32,
+    id: std::cell::Cell<u32>,
 }
 impl Mesh {
     pub fn new(vertices: &[[u32; 3]], indices: &[u32]) -> Self {
         let id = unsafe { mesh_create(vertices.as_ptr().cast(), vertices.len() as u32, indices.as_ptr(), indices.len() as u32) };
-        Self { id }
+        Self { id: id.into() }
+    }
+    pub fn none() -> Self {
+        Self { id: 0.into() }
+    }
+    pub fn id(&self) -> u32 {
+        self.id.get()
+    }
+    /// Gives its room back; it draws nothing after.
+    pub fn release(&self) {
+        let id = self.id.replace(0);
+        if id != 0 {
+            mesh_destroy(id);
+        }
     }
 }
 impl Drop for Mesh {
     fn drop(&mut self) {
-        if self.id != 0 {
-            mesh_destroy(self.id);
-        }
+        self.release();
     }
 }
 

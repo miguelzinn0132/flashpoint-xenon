@@ -83,11 +83,13 @@ bool platform_memory_grow(uint64_t bytes) {
 	(void)bytes;
 	return true;
 }
-// FPX_FREE_MB: as if there were so many for textures.
+// FPX_FREE_MB: as if there were so many for the textures and the game, which the textures take from, as on the
+// console (where the game's memory does too).
 uint32_t platform_free_mb(uint32_t textures) {
+	(void)textures;
 	const char *s = getenv("FPX_FREE_MB");
-	uint32_t all = s ? (uint32_t)atoi(s) : 1 << 20;
-	return all > textures ? all - textures : 0;
+	uint32_t all = s ? (uint32_t)atoi(s) : 1 << 20, taken = gpu_texture_mb() + (uint32_t)(game_memory.pages / 16);
+	return all > taken ? all - taken : 0;
 }
 void platform_thread_started(unsigned n) {
 	char name[16];
@@ -141,7 +143,7 @@ int main(int argc, char **argv) {
 	wasi_init(argv[1], args, env);
 	net_init((s = getenv("FPX_CERTIFICATES")) ? s : "assets/cacert.pem");
 	if (!gpu_init()) host_fail("no Vulkan device");
-	wasm_run((s = getenv("FPX_MEMORY_MB")) ? (uint32_t)atoi(s) : 304);
+	wasm_run((s = getenv("FPX_MEMORY_MB")) ? (uint32_t)atoi(s) : 512);
 	platform_exit(0);
 }
 
@@ -157,6 +159,8 @@ void platform_kernel_done(const void *at, uint32_t bytes) { (void)at, (void)byte
 uint32_t platform_swapped_mb(void) { return 0; }
 bool platform_swap_ready(void) { return false; }
 bool platform_swap_set(bool on) { (void)on; return false; }
+uint32_t platform_swap_bring_back(uint32_t mb) { (void)mb; return 0; }
 void platform_swap_banner(const uint8_t *rgba, uint32_t w, uint32_t h, uint32_t x, uint32_t y) {
 	(void)rgba, (void)w, (void)h, (void)x, (void)y;
 }
+bool platform_swap_overlay(uint32_t state, uint8_t *to) { (void)state, (void)to; return false; }

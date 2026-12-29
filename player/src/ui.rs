@@ -2,7 +2,7 @@
 //! the right.
 
 use crate::catalog::{self, Details, Entry, Field, Found, LISTED, PAGE, Query, Sort};
-use crate::gfx::{Affine, HEIGHT, Pass, Square, WIDTH};
+use crate::gfx::{Affine, Draw, HEIGHT, Pass, Square, WIDTH};
 use crate::host::{Texture, button::*};
 use crate::keys::{BACKSPACE, ENTER, ESCAPE, Key};
 use crate::menu::{Menu, Outcome};
@@ -211,21 +211,35 @@ impl Canvas {
     pub fn swap_close(top: f32) -> (f32, f32, f32, f32) {
         (924.0, top + 12.0, 26.0, 26.0)
     }
-    /// The swap warning's bar without its X, at x, y: `SWAP_BAR` wide and high.
+    /// The swap warning's fixed parts at x, y, `SWAP_BAR` wide and high, opaque, and under them a row of
+    /// `SWAP_GLYPHS` high on nothing: the digits 0 to 9 in cells `SWAP_DIGIT` wide, then " MB". The host draws in the
+    /// sign left of the line, the meter's fill and its MB right of it (host/platform_xenon.c, with the same layout).
     pub fn swap_bar(&mut self, p: &mut Pass, x: f32, y: f32) {
-        self.fill(p, x, y, SWAP_BAR.0, SWAP_BAR.1, [0.0, 0.0, 0.0, 0.7]);
-        self.write(p, "Memory near full, using swap, it may be very slow", style(18).bold().align(Align::Center), x, y + 4.0, 590.0, rgb(0xFFC83A));
+        self.fill(p, x, y, SWAP_BAR.0, SWAP_BAR.1, [0.07, 0.07, 0.07, 1.0]);
+        self.write(p, "Memory near full, using swap, it may be very slow", style(18).bold().align(Align::Center), x + 36.0, y + 4.0, 554.0, rgb(0xFFC83A));
+        self.fill(p, x + 594.0, y + 2.0, 26.0, 26.0, [1.0, 1.0, 1.0, 0.15]);
+        self.write(p, "X", style(18).bold().align(Align::Center), x + 594.0, y + 4.0, 26.0, WHITE);
+        self.fill(p, x + 36.0, y + 35.0, 400.0, 12.0, [1.0, 1.0, 1.0, 0.35]);
+        self.fill(p, x + 37.0, y + 36.0, 398.0, 10.0, [0.07, 0.07, 0.07, 1.0]);
+        let glyphs = y + SWAP_BAR.1;
+        for d in 0..10 {
+            self.write(p, &d.to_string(), style(16).bold().align(Align::Center), x + d as f32 * SWAP_DIGIT, glyphs + 2.0, SWAP_DIGIT, WHITE);
+        }
+        self.write(p, " MB", style(16).bold(), x + 10.0 * SWAP_DIGIT, glyphs + 2.0, 40.0, WHITE);
     }
     /// Where the bar goes, with the game's top at `top`.
     pub fn swap_bar_at(top: f32) -> (f32, f32) {
         (330.0, top + 10.0)
     }
-    pub fn swap_warning(&mut self, p: &mut Pass, top: f32, hover: bool) {
+    /// The warning as the host has it (`host::swap_overlay_into`), its X lit while pointed at.
+    pub fn swap_warning(&mut self, p: &mut Pass, top: f32, picture: &Texture, hover: bool) {
         let (bx, by) = Self::swap_bar_at(top);
-        self.swap_bar(p, bx, by);
-        let (x, y, w, h) = Self::swap_close(top);
-        self.fill(p, x, y, w, h, if hover { [1.0, 0.78, 0.23, 0.9] } else { [1.0, 1.0, 1.0, 0.15] });
-        self.write(p, "X", style(18).bold().align(Align::Center), x, y + 2.0, w, if hover { rgb(0x000000) } else { WHITE });
+        p.draw(&Draw { sampler: 0, ..self.square.image(Affine::rect(bx, by, SWAP_BAR.0, SWAP_BAR.1), picture, [1.0; 4]) });
+        if hover {
+            let (x, y, w, h) = Self::swap_close(top);
+            self.fill(p, x, y, w, h, [1.0, 0.78, 0.23, 1.0]);
+            self.write(p, "X", style(18).bold().align(Align::Center), x, y + 2.0, w, rgb(0x000000));
+        }
     }
     pub fn loading(&mut self, p: &mut Pass, title: &str, line: &str) {
         self.fill(p, 0.0, 0.0, WIDTH, HEIGHT, BACK_COLOR);
@@ -233,8 +247,10 @@ impl Canvas {
         self.write(p, line, style(18).align(Align::Center), 140.0, 358.0, 1000.0, TITLE);
     }
 }
-/// The swap warning's bar, wide and high.
-pub const SWAP_BAR: (f32, f32) = (622.0, 30.0);
+/// The swap warning's bar, wide and high; the row of its digits under it, high, and a digit's cell, wide.
+pub const SWAP_BAR: (f32, f32) = (622.0, 54.0);
+pub const SWAP_GLYPHS: f32 = 22.0;
+pub const SWAP_DIGIT: f32 = 14.0;
 /// Flashpoint's mark of NSFW games.
 fn extreme_badge() -> Texture {
     let data = include_bytes!("../../assets/extreme.png");

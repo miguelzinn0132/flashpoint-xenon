@@ -38,6 +38,8 @@ _Noreturn void host_fail(const char *format, ...) __attribute__((format(printf, 
 // The log's last lines, kept for crash.txt (host/crash.c): each line logged, and the file written as the program fails.
 void crash_note(const char *line);
 void crash_write(const char *reason);
+// One of the swap's lines, for the report; safe from a fault handler.
+void crash_swap_line(const char *line);
 // Whether this is the program's first failure, for host_fail; other threads failing after it never come back.
 bool crash_first(void);
 
@@ -85,10 +87,17 @@ uint32_t platform_swapped_mb(void);
 bool platform_swap_ready(void);
 // Turns the swap on or off (the graphics options); whether there's one to turn.
 bool platform_swap_set(bool on);
+// Brings up to so many MB back from the swap file where there's room for them; the MB still in it.
+uint32_t platform_swap_bring_back(uint32_t mb);
 // The swap warning, premultiplied RGBA, w by h, for the screen at x, y: drawn over the frame shown as pages go out.
 void platform_swap_banner(const uint8_t *rgba, uint32_t w, uint32_t h, uint32_t x, uint32_t y);
+// The player's swap warning: 1 it shows it, 2 it was closed, 0 neither; whether the picture to draw changed, and then
+// it's in `to` (platform_xenon.c's BAR_W by BAR_H, premultiplied RGBA).
+bool platform_swap_overlay(uint32_t state, uint8_t *to);
 // How many MB there are for more textures, those there are taking `textures`.
 uint32_t platform_free_mb(uint32_t textures);
+// What the textures take now, in MB.
+uint32_t gpu_texture_mb(void);
 // Called on a new thread, the nth from 1.
 void platform_thread_started(unsigned n);
 // A frame was submitted. Pixels of B, G, R, A, if platform_wants_frame said so.

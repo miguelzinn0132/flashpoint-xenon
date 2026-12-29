@@ -88,13 +88,13 @@ impl Pass {
         Self { words: Vec::new(), w, h, stencil: false }
     }
     pub fn draw(&mut self, d: &Draw) {
-        if d.count == 0 || d.mesh.id == 0 {
+        if d.count == 0 || d.mesh.id() == 0 {
             return;
         }
         self.stencil |= d.mask != Mask::None;
         let (sx, sy) = (2.0 / self.w, 2.0 / self.h);
         let state = d.shader as u32 | (d.blend as u32) << 8 | (d.mask as u32) << 16 | d.sampler << 24;
-        self.words.extend([DRAW, state, d.mesh.id, d.first, d.count, d.texture, d.stencil]);
+        self.words.extend([DRAW, state, d.mesh.id(), d.first, d.count, d.texture, d.stencil]);
         let s = &d.shape;
         let floats = [
             [s.a * sx, s.b * sy, s.c * sx, s.d * sy],

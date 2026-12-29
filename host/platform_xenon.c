@@ -153,26 +153,96 @@ static bool commit(uint32_t bytes) {
 }
 // Sends so many MB of the game's least used pages to the swap file; whether it freed them.
 #if SWAP
-// The swap warning's pixels, premultiplied RGBA, and where it goes on the screen (player/src/main.rs): drawn over the
-// frame on screen when pages go out, for a game stuck in a long frame shows no frame of its own with it.
+// The swap warning (player/src/ui.rs's swap_bar has the same layout): its fixed parts, premultiplied RGBA from the
+// player, BAR_W by BAR_H and opaque, then under them a row of GLYPH_H with the digits 0 to 9 in cells DIGIT_W wide
+// (put DIGIT_STEP apart) and " MB" after them; and where it goes on the screen. The host puts in a sign that turns while pages move, the
+// meter's fill and its MB, for the player to draw in its frames (platform_swap_overlay) and the swap's watcher over
+// the frame on screen while the game draws none: Bloons TD 5's map pages stopped for minutes. Opaque, for drawing it
+// over itself again changes nothing.
+enum {
+	BAR_W = 622, BAR_H = 54, GLYPH_H = 22, DIGIT_W = 14, DIGIT_STEP = 10, MB_X = 10 * DIGIT_W, MB_W = 40,
+	SIGN_X = 19, SIGN_Y = 15, METER_X = 37, METER_Y = 36, METER_W = 398, METER_H = 10, NUMBER_X = 446, NUMBER_Y = 30,
+};
 static struct {
 	pthread_mutex_t lock;
-	uint8_t *rgba;
-	uint32_t w, h, x, y;
-	double drawn;
-} banner = {PTHREAD_MUTEX_INITIALIZER, NULL, 0, 0, 0, 0, 0};
+	uint8_t *fixed, picture[BAR_W * BAR_H * 4];
+	uint32_t x, y;
+	// What the player said last (platform_swap_overlay): 1 it shows the warning, 2 closed with its X, 0 neither.
+	uint32_t state;
+	// What the picture shows: the sign's step, 8 for still, and the MB; what the player was given last.
+	uint32_t step, mb, given_step, given_mb;
+	double busy_until;
+} banner = {.lock = PTHREAD_MUTEX_INITIALIZER, .step = UINT32_MAX, .given_step = UINT32_MAX};
 static double seconds(void) {
 	struct timespec t;
 	clock_gettime(CLOCK_MONOTONIC, &t);
 	return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
 }
-// At most four times a second; whatever thread sends pages out.
-static void show_banner(void) {
-	if (pthread_mutex_trylock(&banner.lock)) return;
+// Premultiplied colour over a pixel, a of 255 for all of it.
+static void blend(uint8_t *to, const uint8_t rgb[3], uint32_t a) {
+	for (int i = 0; i < 3; i++) to[i] = (uint8_t)((rgb[i] * a + to[i] * (255 - a) + 127) / 255);
+	to[3] = 255;
+}
+static void blend_cell(uint32_t from_x, uint32_t w, uint32_t x, uint32_t y) {
+	for (uint32_t row = 0; row < GLYPH_H && y + row < BAR_H; row++)
+		for (uint32_t column = 0; column < w && x + column < BAR_W; column++) {
+			const uint8_t *g = banner.fixed + ((BAR_H + row) * BAR_W + from_x + column) * 4;
+			uint8_t *to = banner.picture + ((y + row) * BAR_W + x + column) * 4;
+			for (int i = 0; i < 3; i++) {
+				uint32_t v = g[i] + to[i] * (255u - g[3]) / 255;
+				to[i] = (uint8_t)(v > 255 ? 255 : v);
+			}
+		}
+}
+// The picture for this step and MB, with the lock held.
+static void compose(uint32_t step, uint32_t mb) {
+	if (step == banner.step && mb == banner.mb) return;
+	banner.step = step, banner.mb = mb;
+	memcpy(banner.picture, banner.fixed, sizeof banner.picture);
+	// Eight dots around, the one at the step lit and those before it fading; all dim while nothing moves.
+	static const uint8_t lit[3] = {0xFF, 0xC8, 0x3A};
+	for (uint32_t dot = 0; dot < 8; dot++) {
+		const float angle = (float)dot * 0.785398f, cx = SIGN_X + 8.0f * __builtin_sinf(angle), cy = SIGN_Y - 8.0f * __builtin_cosf(angle);
+		const uint32_t behind = (step + 8 - dot) % 8;
+		const float strength = step >= 8 ? 0.3f : behind == 0 ? 1.0f : behind < 4 ? 0.85f - 0.2f * (float)behind : 0.2f;
+		for (int y = (int)cy - 4; y <= (int)cy + 4; y++)
+			for (int x = (int)cx - 4; x <= (int)cx + 4; x++) {
+				const float dx = (float)x + 0.5f - cx, dy = (float)y + 0.5f - cy, d = __builtin_sqrtf(dx * dx + dy * dy);
+				const float cover = d <= 1.9f ? 1.0f : d >= 2.9f ? 0.0f : 2.9f - d;
+				if (cover > 0 && x >= 0 && y >= 0 && x < BAR_W && y < BAR_H)
+					blend(banner.picture + (y * BAR_W + x) * 4, lit, (uint32_t)(cover * strength * 255.0f));
+			}
+	}
+	// The meter, of the most the file holds.
+	const uint32_t fill = (mb > WASM_MB ? WASM_MB : mb) * METER_W / WASM_MB;
+	for (uint32_t y = 0; y < METER_H; y++)
+		for (uint32_t x = 0; x < fill; x++) memcpy(banner.picture + ((METER_Y + y) * BAR_W + METER_X + x) * 4, (const uint8_t[4]){0xFF, 0xC8, 0x3A, 0xFF}, 4);
+	char digits[12];
+	const int n = snprintf(digits, sizeof digits, "%u", (unsigned)mb);
+	uint32_t x = NUMBER_X;
+	for (int i = 0; i < n; i++, x += DIGIT_STEP) blend_cell((uint32_t)(digits[i] - '0') * DIGIT_W, DIGIT_W, x, NUMBER_Y);
+	blend_cell(MB_X, MB_W, x + 4, NUMBER_Y);
+}
+// The sign's step now: 8 while no page moved for a second.
+static uint32_t sign_step(void) {
 	const double now = seconds();
-	if (banner.rgba && now - banner.drawn >= 0.25) {
-		xsdk_present_draw_over_shown(banner.rgba, banner.w, banner.h, banner.x, banner.y);
-		banner.drawn = now;
+	return now < banner.busy_until ? (uint32_t)(now * 10) % 8 : 8;
+}
+// The swap's watcher, every 100 ms: over the frame on screen while the game showed none for 300 ms and the warning is
+// up, or pages move and it wasn't closed.
+static void show_banner(bool moving) {
+	static uint32_t frames;
+	static double changed;
+	const double now = seconds();
+	const uint32_t shown = gpu_frames();
+	if (shown != frames) frames = shown, changed = now;
+	pthread_mutex_lock(&banner.lock);
+	if (moving) banner.busy_until = now + 1.0;
+	if (banner.fixed && now - changed >= 0.3 && (banner.state == 1 || (banner.state == 0 && moving))) {
+		uint32_t out, moved;
+		xsdk_swap_progress(&out, &moved);
+		compose(sign_step(), out / 16);
+		xsdk_present_draw_over_shown(banner.picture, BAR_W, BAR_H, banner.x, banner.y);
 	}
 	pthread_mutex_unlock(&banner.lock);
 }
@@ -180,26 +250,49 @@ static void show_banner(void) {
 void platform_swap_banner(const uint8_t *rgba, uint32_t w, uint32_t h, uint32_t x, uint32_t y) {
 #if SWAP
 	pthread_mutex_lock(&banner.lock);
-	free(banner.rgba);
-	banner.rgba = NULL;
-	if (rgba && w && h && w <= 1280 && h <= 720 && (banner.rgba = malloc((size_t)w * h * 4))) {
-		memcpy(banner.rgba, rgba, (size_t)w * h * 4);
-		banner.w = w, banner.h = h, banner.x = x, banner.y = y;
+	free(banner.fixed);
+	banner.fixed = NULL, banner.step = UINT32_MAX, banner.given_step = UINT32_MAX;
+	if (rgba && w == BAR_W && h == BAR_H + GLYPH_H && (banner.fixed = malloc((size_t)w * h * 4))) {
+		memcpy(banner.fixed, rgba, (size_t)w * h * 4);
+		banner.x = x, banner.y = y;
+	} else if (rgba) {
+		host_log("swap: a warning of %ux%u, not %ux%u", (unsigned)w, (unsigned)h, BAR_W, BAR_H + GLYPH_H);
 	}
 	pthread_mutex_unlock(&banner.lock);
 #else
 	(void)rgba, (void)w, (void)h, (void)x, (void)y;
 #endif
 }
+bool platform_swap_overlay(uint32_t state, uint8_t *to) {
+#if SWAP
+	pthread_mutex_lock(&banner.lock);
+	banner.state = state;
+	bool changed = false;
+	if (banner.fixed && state == 1) {
+		uint32_t out, moved;
+		xsdk_swap_progress(&out, &moved);
+		compose(sign_step(), out / 16);
+		if (banner.step != banner.given_step || banner.mb != banner.given_mb) {
+			memcpy(to, banner.picture, sizeof banner.picture);
+			banner.given_step = banner.step, banner.given_mb = banner.mb;
+			changed = true;
+		}
+	}
+	pthread_mutex_unlock(&banner.lock);
+	return changed;
+#else
+	(void)state, (void)to;
+	return false;
+#endif
+}
 // The player's choice in the graphics options (player/src/settings.rs): off, nothing more goes to the file, and the
 // game's memory stops at NO_SWAP_MB, what the console has room for beside textures.
-static volatile bool swap_on = true;
+static volatile bool swap_on = false;
 enum { NO_SWAP_MB = 304 };
 static bool swap_out_mb(uint32_t mb) {
 #if SWAP
 	if (!swap_on) return false;
 	uint32_t freed = xsdk_swap_out(mb << 20);
-	if (freed) show_banner();
 	if (freed >= 8u << 20) {
 		XsdkSwapStats s;
 		xsdk_swap_stats(&s);
@@ -212,19 +305,47 @@ static bool swap_out_mb(uint32_t mb) {
 #endif
 }
 #if SWAP
-// Every 5 s while the swap is busy, what it wrote and read: a game frozen on it logs nothing else.
+// Every 100 ms the warning (show_banner); every 5 s while the swap is busy, what it wrote and read: a game frozen on it
+// logs nothing else.
 static void *watch_swap(void *unused) {
 	(void)unused;
 	XsdkSwapStats was = {0};
-	for (;;) {
-		sleep(5);
+	uint32_t last = 0;
+	for (uint32_t tick = 1;; tick++) {
+		nanosleep(&(struct timespec){0, 100000000}, NULL);
+		uint32_t out, moved;
+		xsdk_swap_progress(&out, &moved);
+		show_banner(moved != last);
+		last = moved;
+		if (tick % 50) continue;
 		XsdkSwapStats s;
 		xsdk_swap_stats(&s);
-		if (s.written != was.written || s.read != was.read) show_banner();
 		if (s.written != was.written || s.read != was.read || s.errors != was.errors)
 			host_log("swap: %u MB in the file; in 5 s %u MB written, %u MB read back, %u soft faults; %u MB free%s",
 				(unsigned)(s.out / 16), (unsigned)((s.written - was.written) / 16), (unsigned)((s.read - was.read) / 16),
 				(unsigned)(s.soft_faults - was.soft_faults), (unsigned)platform_free_mb(0), s.errors != was.errors ? "; errors" : "");
+		// Where the time went, for choosing how to make the swap faster (xsdk/swap.h's stats).
+		if (s.written != was.written || s.read != was.read) {
+			const unsigned faults = s.hard_faults - was.hard_faults;
+			host_log("swap time: %u faults on pages out, %u ms in them, %u of it waiting for the lock; writes %u ms, reads %u ms, "
+				"commits %u ms, decommits %u ms, protection %u ms; out: %u all zeros, %u unchanged since back; %u faults near the last; "
+				"%u writes, %u pages sent ahead, %u brought back with a fault's",
+				faults, (unsigned)((s.fault_us - was.fault_us) / 1000), (unsigned)((s.lock_wait_us - was.lock_wait_us) / 1000),
+				(unsigned)((s.write_us - was.write_us) / 1000), (unsigned)((s.read_us - was.read_us) / 1000),
+				(unsigned)((s.commit_us - was.commit_us) / 1000), (unsigned)((s.decommit_us - was.decommit_us) / 1000),
+				(unsigned)((s.protect_us - was.protect_us) / 1000), s.zero_out - was.zero_out, s.unchanged_out - was.unchanged_out,
+				s.near_faults - was.near_faults, s.batches - was.batches, s.kept_ahead - was.kept_ahead, s.read_ahead - was.read_ahead);
+			uint64_t in = s.packed_in - was.packed_in, out = s.packed_out - was.packed_out;
+			host_log("swap packing: %u MB packed to %u.%u MB (%u%%) in %u ms, %u.%u MB read in %u ms of unpacking; "
+				"%u pages touched while going out, kept in",
+				(unsigned)(in >> 20), (unsigned)(out >> 20), (unsigned)((out & 0xFFFFF) * 10 >> 20),
+				in ? (unsigned)(out * 100 / in) : 0, (unsigned)((s.pack_us - was.pack_us) / 1000),
+				(unsigned)((s.read_bytes - was.read_bytes) >> 20), (unsigned)(((s.read_bytes - was.read_bytes) & 0xFFFFF) * 10 >> 20),
+				(unsigned)((s.unpack_us - was.unpack_us) / 1000), s.given_back - was.given_back);
+		}
+		// To the drive now: a game frozen on the swap may well be turned off with the power button, and the file
+		// system's last writes would go with it.
+		if (s.written != was.written || s.read != was.read || s.out) xsdk_log_flush();
 		was = s;
 	}
 	return NULL;
@@ -237,9 +358,20 @@ bool platform_make_room(uint32_t bytes) {
 #if SWAP
 static bool swap_ready;
 #endif
+uint32_t platform_swap_bring_back(uint32_t mb) {
+#if SWAP
+	return xsdk_swap_bring_back(mb << 20) >> 20;
+#else
+	(void)mb;
+	return 0;
+#endif
+}
+// With the swap on, a thread of xsdk-edge's keeps this much free ahead of need, so a page coming back only reads.
+enum { KEEP_FREE_MB = LEFT_MB + 16 };
 bool platform_swap_set(bool on) {
 	swap_on = on;
 #if SWAP
+	if (swap_ready) xsdk_swap_keep_free(on ? KEEP_FREE_MB << 20 : 0);
 	return swap_ready;
 #else
 	return false;
@@ -284,11 +416,13 @@ void *platform_memory(uint32_t mb, uint64_t bytes) {
 #if SWAP
 		char path[512];
 		snprintf(path, sizeof path, "%s/swap.bin", wasi_root());
+		xsdk_swap_on_line(crash_swap_line);
 		if (!xsdk_swap_open(path, base, room)) host_log("swap: none");
 		else {
 			swap_ready = true;
 			// Pages coming back keep this free too, or the console's file system crawls.
 			xsdk_swap_reserve(LEFT_MB << 20);
+			if (swap_on) xsdk_swap_keep_free(KEEP_FREE_MB << 20);
 			pthread_t watcher;
 			pthread_create(&watcher, NULL, watch_swap, NULL);
 		}

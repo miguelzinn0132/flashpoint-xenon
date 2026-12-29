@@ -110,10 +110,10 @@ For how specific games run, see [COMPATIBILITY.md](COMPATIBILITY.md).
 
 - Speed: most games made for Flash Player run well, but heavy ones run slower than on a PC. Games that draw their whole
   screen in software, or that run a lot of physics (Crush the Castle at the start of a level), can be slow.
-- Memory: the console has 512 MB in all. When a game needs more, part of its memory goes to a swap file
-  (`swap.bin`, beside `default.xex`, up to 512 MB). The game can freeze or slow down while the swap works, and a warning
-  says so at the top of the screen. You can turn the swap off in Options, Graphics; games that need more memory
-  then close instead.
+- Memory: the console has 512 MB in all, and a game that needs more closes. In Options, Graphics you can turn on a swap
+  file (`swap.bin`, beside `default.xex`, up to 512 MB, off by default as it's still being tested): part of the game's
+  memory goes to it when the console runs short. The game can freeze or slow down while the swap works; a warning at
+  the top of the screen says so, with how much is in the file and a sign that turns while it's busy.
 - Not supported: Stage3D, Pixel Bender, filters (glow, blur, drop shadow), and the Overlay, Hard Light and Difference
   blend modes. Darken is drawn as Multiply.
 - Only Flash games, and only those whose files are in Flashpoint's download or on its legacy server. Games never reach the
@@ -128,7 +128,7 @@ The port runs Ruffle and the launcher (`player/`, in Rust) as WebAssembly, turne
 Linux, to test on a PC.
 
 Since 0.3.0 the console build uses xsdk-edge instead of xsdk. The fork adds a swap file for the game's memory
-(`xsdk/swap.h`), lets a title draw over the frame on screen while it's stuck in a long one, and tells the kernel the
+(`xsdk/swap.h`, its pages packed and written from a thread of their own), lets a title draw over the frame on screen while it's stuck in a long one, and tells the kernel the
 real screen size, so Aurora's and xbdm's screenshots come out 1280x720 instead of 640x480.
 
 You need:

@@ -253,6 +253,12 @@ const SHORT_MB: u32 = 64;
 /// this stays where everything still fits in the console's: only what the collector can't free in time goes to the
 /// slow swap file.
 const COLLECT_FROM_MB: usize = 264;
+/// While the collector is held for the swap, what comes back from the file each frame, at most.
+const BRING_BACK_MB: u32 = 2;
+/// The longest the collector is held for the swap, and the most the memory in use may grow meanwhile: past either, it
+/// goes again whatever's in the file, or the memory would only grow.
+const HOLD_MOST: Duration = Duration::from_secs(20);
+const HOLD_GROWTH_MB: usize = 48;
 /// Fewer objects than this aren't worth a whole collection.
 const FEW_OBJECTS: usize = 50_000;
 
@@ -263,6 +269,9 @@ pub struct Session {
     collected: usize,
     /// Whether the collector went back to its usual pace.
     usual_pace: bool,
+    /// While some of the game's memory is in the swap file: since when the collector has been held, and the memory in
+    /// use then (`hold_while_swapped`).
+    swap_hold: Option<(Instant, usize)>,
     /// Each player's, as Settings has them.
     binds: [Binds; PLAYERS],
     /// How much faster than usual each player's pointer moves.
@@ -346,6 +355,7 @@ impl Session {
             settled: host::texture_bytes(),
             collected: 0,
             usual_pace: false,
+            swap_hold: None,
             binds: std::array::from_fn(|n| settings.binds(Some(id), n)),
             mouse_speeds: mouse_speeds(id, settings),
             quality,
@@ -438,6 +448,12 @@ impl Session {
                     Bind::Nothing => {}
                 }
             }
+            if let Some((x, y)) = pad.point_at {
+                let (left, top, right, bottom) = self.shown;
+                self.pointers[player] = (x.clamp(left, right), y.clamp(top, bottom));
+                self.pointed[player] = Some(Instant::now());
+                self.move_mouse(player);
+            }
             self.point(player, push, clicks, dt);
         }
         let held = std::mem::take(&mut self.held);
@@ -519,10 +535,11 @@ impl Session {
                 *at = (at.0.clamp(left, right), at.1.clamp(top, bottom));
             }
         }
+        let held = Self::hold_while_swapped(&mut self.swap_hold, &mut p, now);
         // A game may make pictures and drop them faster than Ruffle would come to notice.
         let bytes = host::texture_bytes();
         self.settled = self.settled.min(bytes);
-        if bytes > self.settled + NEW_PICTURES {
+        if !held && bytes > self.settled + NEW_PICTURES {
             let began = Instant::now();
             p.collect_garbage();
             self.settled = host::texture_bytes();
@@ -534,7 +551,7 @@ impl Session {
             p.collect_at_usual_pace();
             self.usual_pace = true;
         }
-        if objects > FEW_OBJECTS.max(self.collected + self.collected / 2) && (host::memory_free_mb() < SHORT_MB || near_end) {
+        if !held && objects > FEW_OBJECTS.max(self.collected + self.collected / 2) && (host::memory_free_mb() < SHORT_MB || near_end) {
             let began = Instant::now();
             p.collect_garbage();
             self.collected = p.object_count();
@@ -565,6 +582,35 @@ impl Session {
             self.rate = (Instant::now(), 0, (self.rate.1 as f32 / since).round() as u32);
         }
         new
+    }
+    /// Holds the collector while some of the game's memory is in the swap file, bringing it back a little each frame
+    /// where there's room; whether it's held. Collecting reads objects all over the memory, and each one in the file came
+    /// back by sending another out: Bloons TD 5's map pages froze for minutes. It goes again once all is back, or after
+    /// `HOLD_MOST`, or once the memory in use grew `HOLD_GROWTH_MB`.
+    fn hold_while_swapped(swap_hold: &mut Option<(Instant, usize)>, p: &mut Player, now: Instant) -> bool {
+        let swapped = host::memory_swapped_mb();
+        let left = if swapped > 0 { host::memory_bring_back(BRING_BACK_MB) } else { 0 };
+        let used = host::memory_used();
+        let hold = match *swap_hold {
+            _ if left == 0 => false,
+            None => true,
+            Some((since, at)) => now - since < HOLD_MOST && used < at + (HOLD_GROWTH_MB << 20),
+        };
+        match (hold, *swap_hold) {
+            (true, None) => {
+                *swap_hold = Some((now, used));
+                p.hold_collection(true);
+                eprintln!("swap: the collector held, {left} MB in the file");
+            }
+            (false, Some((since, at))) => {
+                *swap_hold = None;
+                p.hold_collection(false);
+                eprintln!("swap: the collector goes again after {:.1} s, {left} MB in the file, {} MB more in use",
+                    (now - since).as_secs_f32(), used.saturating_sub(at) >> 20);
+            }
+            _ => {}
+        }
+        hold
     }
     /// New frames of the game shown a second; the pointer's moves don't count.
     pub fn fps(&self) -> u32 {

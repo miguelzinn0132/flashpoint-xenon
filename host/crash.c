@@ -21,6 +21,26 @@ static unsigned repeats;
 // launcher.
 static char playing[512];
 
+// The swap's lines (xsdk_swap_on_line), kept apart: they're said from fault handlers, which may run on a thread
+// holding `lock`, and the rest would push them out. The first SWAP_FIRST, and the last ones after.
+enum { SWAP_LINES = 24, SWAP_FIRST = 8, SWAP_LINE = 200 };
+static char swap_lines[SWAP_LINES][SWAP_LINE];
+static unsigned swap_said;
+void crash_swap_line(const char *line) {
+	const unsigned n = __atomic_fetch_add(&swap_said, 1, __ATOMIC_ACQ_REL);
+	const unsigned at = n < SWAP_FIRST ? n : SWAP_FIRST + (n - SWAP_FIRST) % (SWAP_LINES - SWAP_FIRST);
+	snprintf(swap_lines[at], SWAP_LINE, "%s", line);
+}
+static void write_swap_lines(FILE *f) {
+	const unsigned n = __atomic_load_n(&swap_said, __ATOMIC_ACQUIRE);
+	if (!n) return;
+	fprintf(f, "---\nthe swap's lines, %u in all:\n", n);
+	for (unsigned i = 0; i < n && i < SWAP_FIRST; i++) fprintf(f, "%s\n", swap_lines[i]);
+	if (n <= SWAP_FIRST) return;
+	const unsigned later = n - SWAP_FIRST, ring = SWAP_LINES - SWAP_FIRST, shown = later < ring ? later : ring;
+	if (later > ring) fprintf(f, "(%u more)\n", later - ring);
+	for (unsigned i = later - shown; i < later; i++) fprintf(f, "%s\n", swap_lines[SWAP_FIRST + i % ring]);
+}
 static void put(const char *text, size_t bytes) {
 	for (; bytes; bytes--) {
 		kept[next++] = *text++;
@@ -77,6 +97,7 @@ void crash_write(const char *reason) {
 		}
 		fwrite(kept, 1, next, f);
 		if (repeats) fprintf(f, "(the line before, %u more times)\n", repeats);
+		write_swap_lines(f);
 		fclose(f);
 	}
 	if (locked) pthread_mutex_unlock(&lock);

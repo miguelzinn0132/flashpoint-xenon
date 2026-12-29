@@ -734,7 +734,7 @@ dependencies = [
 
 [[package]]
 name = "flashpoint-xenon"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "ab_glyph",
  "async-channel",
