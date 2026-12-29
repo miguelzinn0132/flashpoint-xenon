@@ -68,6 +68,24 @@ U32 import_retake(wasmModuleInstance *i, U32 p, U32 bytes) {
 	uint8_t *a, *b;
 	return !inside(p, bytes, &a, &b) || platform_retake(a, b);
 }
+U32 import_mouse_open(wasmModuleInstance *i) {
+	(void)i;
+	return platform_mouse_open();
+}
+U32 import_mouse_read(wasmModuleInstance *i, U32 p) {
+	(void)i;
+	int32_t state[5];
+	const bool any = platform_mouse(state);
+	for (int n = 0; n < 5; n++) wr32(p + 4 * n, (uint32_t)state[n]);
+	return any;
+}
+U32 import_key_read(wasmModuleInstance *i, U32 p) {
+	(void)i;
+	uint32_t key[3];
+	if (!platform_key(key)) return 0;
+	for (int n = 0; n < 3; n++) wr32(p + 4 * n, key[n]);
+	return 1;
+}
 U32 import_pad_read(wasmModuleInstance *i, U32 index, U32 p) {
 	(void)i;
 	int32_t state[7];

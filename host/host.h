@@ -94,6 +94,13 @@ void platform_swap_banner(const uint8_t *rgba, uint32_t w, uint32_t h, uint32_t 
 // The player's swap warning: 1 it shows it, 2 it was closed, 0 neither; whether the picture to draw changed, and then
 // it's in `to` (platform_xenon.c's BAR_W by BAR_H, premultiplied RGBA).
 bool platform_swap_overlay(uint32_t state, uint8_t *to);
+// The keyboard's next key, if one came: its Windows virtual key, the character it types (0 for none), and flags 1 for
+// down, 2 for up, 4 for a repeat.
+bool platform_key(uint32_t key[3]);
+// A USB mouse: hooks in, whether it can be had at all; then movement since the last call in the mouse's counts (right
+// and down positive), wheel notches (away positive), buttons (1 left, 2 right, 4 middle) and mice plugged in.
+bool platform_mouse_open(void);
+bool platform_mouse(int32_t state[5]);
 // How many MB there are for more textures, those there are taking `textures`.
 uint32_t platform_free_mb(uint32_t textures);
 // What the textures take now, in MB.

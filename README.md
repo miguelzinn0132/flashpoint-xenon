@@ -68,14 +68,14 @@ leaves no report.
 
 A game's details show its information from Flashpoint, its size, and when you last played it and for how long.
 
-A game's menu (X) has: Play, Add to favorites, Controls, Graphics, Delete save, Remove from the console.
+A game's menu (X) has: Play, Add to favorites, Controls, Graphics, Mouse settings, Delete save, Remove from the console.
 
 Games marked as not safe for work stay hidden until "Show NSFW games" is turned on in Options, and then have an 18
 badge on their picture.
 
 ### In a game
 
-Select opens the game's menu: Resume, Controls, Graphics, Type with a keyboard, Restart game, Exit game. LB and RB pressed
+Select opens the game's menu: Resume, Controls, Graphics, Mouse settings, Type with a keyboard, Restart game, Exit game. LB and RB pressed
 together open the keyboard straight away; the game gets the text when you choose Done, and B goes back to the game.
 
 **Graphics** has the Flash Player quality (Low has no anti-aliasing, Medium 2x, High 4x), an FPS counter (for every game),
@@ -104,15 +104,27 @@ Up to four controllers can play at once, each with its own player's controls; LB
 the Controls page. For two players on one keyboard, as in Fireboy and Watergirl, set Player 2's left stick to the arrow
 keys. Any controller can use the launcher and the menus.
 
+### Keyboard and mouse
+
+A USB keyboard types into games as it is, and works the launcher and the menus: the arrows move, Enter chooses, Esc goes
+back, Tab is X, Space is Y, Page Up and Down turn the pages, Home and End scroll a game's details, and typing a letter
+starts a search. F1 opens the menu in a game. The hints at the bottom of the screen name the keys once it's used.
+
+A USB mouse works on system version 2.0.17559. Plug it in after Flashpoint has started; one plugged in before needs
+plugging in again. In the launcher a click picks a game and a click on the one picked plays it, a right click opens
+its menu, and everything else, tags, the search, the lists, the menus and the hints at the bottom, takes a click. The
+wheel turns the pages of games, or scrolls the details it's over. In a game the mouse has a pointer of its own, black
+edged in white, beside the controllers'; its middle button opens the menu. Mouse settings has its sensitivity,
+acceleration and raw input (the mouse's own movement, no acceleration), for every game.
+
 ## Limits
 
 For how specific games run, see [COMPATIBILITY.md](COMPATIBILITY.md).
 
 - Speed: most games made for Flash Player run well, but heavy ones run slower than on a PC. Games that draw their whole
   screen in software, or that run a lot of physics (Crush the Castle at the start of a level), can be slow.
-- Memory: the console has 512 MB in all, and a game that needs more closes. In Options, Graphics you can turn on a swap
-  file (`swap.bin`, beside `default.xex`, up to 512 MB, off by default as it's still being tested): part of the game's
-  memory goes to it when the console runs short. The game can freeze or slow down while the swap works; a warning at
+- Memory: the console has 512 MB in all. When a game needs more, part of its memory goes to a swap file (`swap.bin`,
+  beside `default.xex`, up to 512 MB); without it, the game closes. It can be turned off in Options, Graphics. The game can freeze or slow down while the swap works; a warning at
   the top of the screen says so, with how much is in the file and a sign that turns while it's busy.
 - Not supported: Stage3D, Pixel Bender, filters (glow, blur, drop shadow), and the Overlay, Hard Light and Difference
   blend modes. Darken is drawn as Multiply.
@@ -127,9 +139,16 @@ The port runs Ruffle and the launcher (`player/`, in Rust) as WebAssembly, turne
 (`host/`, in C) for graphics through vulkan4xenon, sound, controllers, files and HTTPS. The same host also builds for
 Linux, to test on a PC.
 
-Since 0.3.0 the console build uses xsdk-edge instead of xsdk. The fork adds a swap file for the game's memory
-(`xsdk/swap.h`, its pages packed and written from a thread of their own), lets a title draw over the frame on screen while it's stuck in a long one, and tells the kernel the
-real screen size, so Aurora's and xbdm's screenshots come out 1280x720 instead of 640x480.
+Since 0.3.0 the console build uses xsdk-edge instead of xsdk. What the fork adds over xsdk, each usable by any title:
+
+- A swap file for memory past the console's 512 MB (`xsdk/swap.h`): the least used 64 KB pages go to a file when the
+  console runs short, packed and written in batches from a thread of their own, and come back when touched.
+- A USB keyboard (`xsdk/keyboard.h`) through XAM's key queue, and a USB mouse (`xsdk/mouse.h`) through hooks on the
+  kernel's HID driver while the title runs, on 2.0.17559.
+- Drawing over the frame on screen while a title is stuck in a long one (the swap warning), a log flushed on request,
+  and the real screen size told to the kernel, so Aurora's and xbdm's screenshots come out 1280x720, not 640x480.
+
+Its README and docs/GUIDE.md ("Keyboard, mouse and swap") show how a title uses them.
 
 You need:
 

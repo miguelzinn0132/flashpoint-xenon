@@ -3,6 +3,7 @@
 mod alloc;
 mod catalog;
 mod crash;
+mod cursor;
 mod game;
 mod gfx;
 mod host;
@@ -23,6 +24,7 @@ use gfx::{HEIGHT, Pass, WIDTH};
 use host::{Pad, button::*};
 use menu::{Menu, Outcome};
 use std::time::{Duration, Instant};
+use cursor::Cursor;
 use ui::{Action, Browser, Canvas};
 
 /// Buttons newly down, with the directions repeating while held. The left stick counts as the D-pad.
@@ -83,7 +85,13 @@ fn show(canvas: &mut Canvas, mut words: Vec<u32>, pass: Pass, clear: [f32; 4]) {
 }
 
 /// Plays until the player goes back. What went wrong, if it couldn't start.
-fn play(id: &str, title: &str, canvas: &mut Canvas, workers: &net::Workers, speaker: &game::Speaker, settings: &mut settings::Settings) -> Result<(), String> {
+/// Whether the controller was used: a button went down or a stick was pushed well over.
+fn pad_used(pad: &Pad, pressed: u32) -> bool {
+    pressed & pad.buttons != 0 || pad.left.0.hypot(pad.left.1) > 0.5 || pad.right.0.hypot(pad.right.1) > 0.5
+}
+
+#[expect(clippy::too_many_arguments)]
+fn play(id: &str, title: &str, canvas: &mut Canvas, cursor: &mut Cursor, workers: &net::Workers, speaker: &game::Speaker, settings: &mut settings::Settings) -> Result<(), String> {
     'restart: loop {
         for _ in 0..2 {
             let mut pass = Pass::new(WIDTH, HEIGHT);
@@ -106,6 +114,7 @@ fn play(id: &str, title: &str, canvas: &mut Canvas, workers: &net::Workers, spea
         let mut ran = Duration::ZERO;
         let (mut presses, mut menu, mut last) = (Presses { held: u32::MAX, since: None }, None::<Menu>, Instant::now());
         let mut pointer_shown = [false; keys::PLAYERS];
+        let mut mouse_shown = false;
         let mut fps_shown = 0;
         let mut swap_shown = false;
         // Closed with its X, the warning stays away until the swap is empty again.
@@ -114,7 +123,28 @@ fn play(id: &str, title: &str, canvas: &mut Canvas, workers: &net::Workers, spea
         let steady = std::env::var_os("FPX_STEADY_POINTER").is_some();
         while host::is_running() {
             let pad = host::read_pads();
-            let pressed = presses.next(&pad);
+            // A USB keyboard's keys are the game's, but F1 opens the menu, and the menu takes them as buttons too.
+            let keys = host::read_keys();
+            // A USB mouse has a pointer of its own over the game, beside the players'; its middle button opens the menu.
+            if menu.is_none() {
+                cursor.place(session.usb_at);
+            }
+            cursor.read(settings);
+            let mut with_keys = *pad;
+            with_keys.buttons |= if menu.is_some() { keys.buttons } else { keys.buttons & BACK };
+            if cursor.buttons & host::mouse_button::MIDDLE != 0 {
+                with_keys.buttons |= BACK;
+            }
+            let mut pressed = presses.next(&with_keys);
+            ui::note_input(&keys, &pad, pressed);
+            if pad_used(&pad, pressed) || keys.list.iter().any(|k| k.down) {
+                cursor.hide();
+            }
+            // Typing into the game, the keys are letters, not buttons.
+            let typing = menu.as_ref().is_some_and(Menu::typing);
+            if typing {
+                pressed &= !(keys.buttons & !pad.buttons);
+            }
             // A test's controller script counts frames, so the pointer does too.
             let step = last.elapsed();
             let dt = if steady { 1.0 / 60.0 } else { step.as_secs_f32().min(0.1) };
@@ -128,7 +158,13 @@ fn play(id: &str, title: &str, canvas: &mut Canvas, workers: &net::Workers, spea
             }
             let mut draw = true;
             if let Some(open) = &mut menu {
-                let outcome = open.input(pressed, settings);
+                if cursor.used {
+                    pressed |= open.mouse(cursor);
+                }
+                let mut outcome = if typing { open.type_keys(&keys.list) } else { Outcome::Stay };
+                if outcome == Outcome::Stay {
+                    outcome = open.input(pressed, settings);
+                }
                 session.configure(id, settings);
                 let resume = match outcome {
                     Outcome::Restart => {
@@ -156,7 +192,7 @@ fn play(id: &str, title: &str, canvas: &mut Canvas, workers: &net::Workers, spea
                 session.pause(true);
                 menu = Some(Menu::keyboard(id, title));
             } else {
-                let before = session.pointers;
+                let before = (session.pointers, session.usb_at);
                 if let Some(rgba) = &banner
                     && session.top() != banner_top
                 {
@@ -165,12 +201,16 @@ fn play(id: &str, title: &str, canvas: &mut Canvas, workers: &net::Workers, spea
                     host::set_swap_banner(rgba, bar_w, (ui::SWAP_BAR.1 + ui::SWAP_GLYPHS) as u32, x as u32, y as u32);
                 }
                 session.button = swap_shown.then(|| ui::Canvas::swap_close(session.top()));
+                session.keyboard(&keys.list);
+                let mouse_buttons = cursor.buttons & !host::mouse_button::MIDDLE;
+                session.usb_mouse(cursor.moved.then_some(cursor.at), if cursor.used { mouse_buttons } else { 0 }, cursor.wheel);
                 session.input(&pad, dt);
                 if std::mem::take(&mut session.button_pressed) {
                     swap_closed = true;
                 }
                 let visible = session.pointed.map(|t| t.is_some_and(|t| t.elapsed() < Duration::from_secs(4)));
-                draw = session.tick() || before != session.pointers || visible != pointer_shown;
+                let mouse_visible = session.usb_pointed.is_some_and(|t| t.elapsed() < Duration::from_secs(4));
+                draw = session.tick() || before != (session.pointers, session.usb_at) || visible != pointer_shown || mouse_visible != mouse_shown;
                 draw |= settings.show_fps && session.fps() != fps_shown;
                 // Shown from a little before the swap starts: a game that needs much more at once can stop for a
                 // long time while pages go to the drive, drawing nothing new (at 128 MB free, it was up all through
@@ -183,14 +223,12 @@ fn play(id: &str, title: &str, canvas: &mut Canvas, workers: &net::Workers, spea
                 swap_shown = showing;
                 // Lit while a pointer that's showing is over the X.
                 let (bx, by, bw, bh) = ui::Canvas::swap_close(session.top());
-                let hover = showing
-                    && (0..keys::PLAYERS).any(|n| {
-                        let (x, y) = session.pointers[n];
-                        visible[n] && x >= bx && x < bx + bw && y >= by && y < by + bh
-                    });
+                let over = |(x, y): (f32, f32)| x >= bx && x < bx + bw && y >= by && y < by + bh;
+                let hover = showing && ((0..keys::PLAYERS).any(|n| visible[n] && over(session.pointers[n])) || mouse_visible && over(session.usb_at));
                 draw |= hover != swap_hover;
                 swap_hover = hover;
                 pointer_shown = visible;
+                mouse_shown = mouse_visible;
             }
             // Its sign turns while pages move.
             if let Some(texture) = &warning {
@@ -218,6 +256,9 @@ fn play(id: &str, title: &str, canvas: &mut Canvas, workers: &net::Workers, spea
             }
             if let Some(menu) = &menu {
                 menu.draw(canvas, &mut pass, settings);
+                if cursor.used {
+                    canvas.mouse_pointer(&mut pass, cursor.at.0, cursor.at.1);
+                }
             } else {
                 // The last to move on top.
                 let mut shown: Vec<usize> = (0..keys::PLAYERS).filter(|&n| pointer_shown[n]).collect();
@@ -225,8 +266,13 @@ fn play(id: &str, title: &str, canvas: &mut Canvas, workers: &net::Workers, spea
                 for n in shown {
                     canvas.pointer(&mut pass, session.pointers[n].0, session.pointers[n].1, ui::POINTERS[n]);
                 }
+                // The USB mouse's, black edged in white, over them.
+                if mouse_shown {
+                    canvas.mouse_pointer(&mut pass, session.usb_at.0, session.usb_at.1);
+                }
             }
             show(canvas, frame.before, pass, frame.clear);
+            ui::hits_drawn();
         }
         settings.add_playtime(id, ran.as_secs());
         return Ok(());
@@ -244,6 +290,9 @@ fn main() {
     host::blend_natively();
     let mut settings = settings::Settings::load();
     host::set_swap(settings.swap);
+    // The USB mouse's hooks go in now, so a mouse plugged in from here on is Flashpoint's.
+    host::mouse_there();
+    let mut cursor = Cursor::default();
     let workers = net::Workers::new();
     let speaker = game::speaker();
     let mut canvas = Canvas::new();
@@ -263,8 +312,25 @@ fn main() {
 
     while host::is_running() {
         let pad = host::read_pads();
-        let pressed = presses.next(&pad);
-        browser.input(pressed, pad.right.1 * 12.0, &mut settings);
+        // A USB keyboard's arrows, Enter and Escape as the controller's buttons, but not while it's typing a search.
+        let keys = host::read_keys();
+        let typing = browser.typing();
+        let mut with_keys = *pad;
+        with_keys.buttons |= keys.buttons;
+        cursor.read(&settings);
+        let mut pressed = presses.next(&with_keys);
+        ui::note_input(&keys, &pad, pressed);
+        if typing {
+            pressed &= !(keys.buttons & !pad.buttons);
+        }
+        if pad_used(&pad, pressed) || keys.list.iter().any(|k| k.down) {
+            cursor.hide();
+        }
+        if cursor.used {
+            pressed |= browser.mouse(&cursor);
+        }
+        browser.type_keys(&keys.list, &mut settings);
+        browser.input(pressed, (pad.right.1 + keys.scroll).clamp(-1.0, 1.0) * 12.0, &mut settings);
         if let Some(entry) = wanted.take() {
             browser.begin(entry);
         }
@@ -274,7 +340,7 @@ fn main() {
         }
         if let Action::Play(entry) = action {
             browser.rest();
-            if let Err(e) = play(&entry.id, &entry.title, &mut canvas, &workers, &speaker, &mut settings) {
+            if let Err(e) = play(&entry.id, &entry.title, &mut canvas, &mut cursor, &workers, &speaker, &mut settings) {
                 browser.notice(&entry.title, &e);
             }
             // What the game had and freed goes back to the console, for the next one's textures.
@@ -287,6 +353,10 @@ fn main() {
         }
         let mut pass = Pass::new(WIDTH, HEIGHT);
         browser.draw(&mut canvas, &mut pass, &settings);
+        if cursor.used {
+            canvas.mouse_pointer(&mut pass, cursor.at.0, cursor.at.1);
+        }
         show(&mut canvas, Vec::new(), pass, [0.0, 0.0, 0.0, 1.0]);
+        ui::hits_drawn();
     }
 }

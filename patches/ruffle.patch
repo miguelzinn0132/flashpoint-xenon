@@ -6655,7 +6655,7 @@ index ac82a437..6275eb8c 100644
 +    }
  }
 diff --git a/core/src/avm1/runtime.rs b/core/src/avm1/runtime.rs
-index 8a5fec07..ce5db680 100644
+index 8a5fec07..6c6cb8de 100644
 --- a/core/src/avm1/runtime.rs
 +++ b/core/src/avm1/runtime.rs
 @@ -1,4 +1,5 @@
@@ -6726,6 +6726,38 @@ index 8a5fec07..ce5db680 100644
          // Storage for objects to remove
          // Have to do this in two passes to avoid borrow-mut while already borrowed
          let mut out = Vec::new();
+@@ -548,6 +557,31 @@ impl<'gc> Avm1<'gc> {
+         }
+     }
+ 
++    /// Moves a movie clip to the front of the execution list, as if it had just been created: a clip whose content
++    /// `loadMovie` replaced is a new instance to Flash, and runs its frame before the clips that were there already.
++    /// Hoshi Saga's levels: the main movie's preloader `play()`s the loaded level once it's all there, and the level's
++    /// own first frame, a `stop()`, has to have run by then.
++    pub fn move_to_exec_list_front(&mut self, gc_context: &Mutation<'gc>, clip: MovieClip<'gc>) {
++        let mut prev: Option<MovieClip<'gc>> = None;
++        let mut at = self.clip_exec_list;
++        while let Some(c) = at {
++            if crate::display_object::DisplayObject::ptr_eq::<crate::display_object::DisplayObject<'gc>>(c.into(), clip.into()) {
++                if prev.is_none() {
++                    return;
++                }
++                let next = c.next_avm1_clip();
++                if let Some(prev) = prev {
++                    prev.set_next_avm1_clip(gc_context, next);
++                }
++                c.set_next_avm1_clip(gc_context, self.clip_exec_list);
++                self.clip_exec_list = Some(c);
++                return;
++            }
++            prev = Some(c);
++            at = c.next_avm1_clip();
++        }
++    }
++
+     pub fn get_registered_constructor(
+         &self,
+         swf_version: u8,
 diff --git a/core/src/avm1/scope.rs b/core/src/avm1/scope.rs
 index 5660a1d9..9025a64a 100644
 --- a/core/src/avm1/scope.rs
@@ -19594,7 +19626,7 @@ index 8954fb23..97d715ba 100644
  
      fn get(&self, key: SwfMovie<'gc>) -> Option<&MovieLibrary<'gc>> {
 diff --git a/core/src/loader.rs b/core/src/loader.rs
-index c4b25cbb..a09441f4 100644
+index c4b25cbb..06e88206 100644
 --- a/core/src/loader.rs
 +++ b/core/src/loader.rs
 @@ -789,6 +789,9 @@ impl<'gc> MovieLoader<'gc> {
@@ -19684,7 +19716,18 @@ index c4b25cbb..a09441f4 100644
  pub fn load_sound_avm1_blocking<'gc>(
      uc: &mut UpdateContext<'gc>,
      sound_object: Object<'gc>,
-@@ -2366,7 +2380,7 @@ impl<'gc> MovieLoader<'gc> {
+@@ -1826,6 +1840,10 @@ impl<'gc> MovieLoader<'gc> {
+                     // Loaded movies are considered to be timeline-instantiated
+                     mc.set_instantiated_by_timeline(true);
+ 
++                    if matches!(vm_data, MovieLoaderVMData::Avm1 { .. }) && !movie.is_action_script_3() {
++                        uc.avm1.move_to_exec_list_front(uc.gc(), mc);
++                    }
++
+                     if matches!(vm_data, MovieLoaderVMData::Avm2 { .. })
+                         && !movie.is_action_script_3()
+                     {
+@@ -2366,7 +2384,7 @@ impl<'gc> MovieLoader<'gc> {
      fn load_error_swf(mc: MovieClip<'gc>, uc: &mut UpdateContext<'gc>, mut swf_url: String) {
          // If a local URL is fetched using the flash plugin, the _url property
          // won't be changed => It keeps being the parent SWF URL.

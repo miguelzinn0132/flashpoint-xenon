@@ -1,8 +1,8 @@
 //! A game running in Ruffle: its files, sound and input.
 
 use crate::gfx::{HEIGHT, WIDTH};
-use crate::host::{self, Pads};
-use crate::keys::{Bind, Binds, INPUTS, Key, LEFT_STICK, PLAYERS, Stick, stick_keys};
+use crate::host::{self, Keystroke, Pads};
+use crate::keys::{Bind, Binds, INPUTS, Key, LEFT_STICK, PLAYERS, Stick, from_vk, stick_keys};
 use crate::library::{self, Files, Lookup};
 use crate::net::{Failure, Progress, Workers, get};
 use crate::renderer::{Frame, SharedQuality, XenonRenderer, apply_quality};
@@ -15,7 +15,7 @@ use ruffle_core::backend::audio::{
 };
 use ruffle_core::backend::navigator::{ErrorResponse, NavigationMethod, NavigatorBackend, OwnedFuture, Request, SuccessResponse, url_from_relative_url};
 use ruffle_core::config::Letterbox;
-use ruffle_core::events::{MouseButton, PlayerEvent};
+use ruffle_core::events::{KeyDescriptor, MouseButton, MouseWheelDelta, PlayerEvent};
 use ruffle_core::indexmap::IndexMap;
 use ruffle_core::loader::Error;
 use ruffle_core::socket::{ConnectionState, SocketAction, SocketHandle};
@@ -302,6 +302,15 @@ pub struct Session {
     /// Of each controller.
     quiet: [u32; PLAYERS],
     held: Vec<Key>,
+    /// The USB keyboard's keys the game has down, by their virtual keys.
+    keyboard: Vec<(u16, KeyDescriptor)>,
+    /// A USB mouse, a pointer of its own beside the players': where it moved to this frame, its buttons and its
+    /// wheel's notches, for `input`; where it is, when it last moved, and its buttons down, left and right.
+    usb: (Option<(f32, f32)>, u32, i32),
+    pub usb_at: (f32, f32),
+    pub usb_pointed: Option<Instant>,
+    usb_clicking: [bool; 2],
+    usb_on_button: bool,
     speaker: Speaker,
     typing: VecDeque<char>,
     /// Since when, frames drawn, time in scripts and time drawing: for the log.
@@ -374,6 +383,12 @@ impl Session {
             mouse: (WIDTH / 2.0, HEIGHT / 2.0),
             quiet: [u32::MAX; PLAYERS],
             held: Vec::new(),
+            keyboard: Vec::new(),
+            usb: (None, 0, 0),
+            usb_at: (WIDTH / 2.0, HEIGHT / 2.0),
+            usb_pointed: None,
+            usb_clicking: [false; 2],
+            usb_on_button: false,
             speaker: speaker.clone(),
             typing: VecDeque::new(),
             stats: (Instant::now(), 0, Duration::ZERO, Duration::ZERO),
@@ -402,9 +417,13 @@ impl Session {
         for key in std::mem::take(&mut self.held) {
             self.send(PlayerEvent::KeyUp { key: key.descriptor() });
         }
+        for (_, key) in std::mem::take(&mut self.keyboard) {
+            self.send(PlayerEvent::KeyUp { key });
+        }
         let clicking = std::mem::take(&mut self.clicking);
+        let usb_clicking = std::mem::take(&mut self.usb_clicking);
         for (n, button) in [MouseButton::Left, MouseButton::Right].into_iter().enumerate() {
-            if clicking.iter().any(|c| c[n]) {
+            if clicking.iter().any(|c| c[n]) || usb_clicking[n] {
                 self.send(PlayerEvent::MouseUp { x: self.mouse.0.into(), y: self.mouse.1.into(), button });
             }
         }
@@ -417,6 +436,30 @@ impl Session {
     /// The top of the game on the screen.
     pub fn top(&self) -> f32 {
         self.shown.1 - 1.0
+    }
+    /// A USB keyboard's keys, as they are: down, up, and repeats while held, with the characters they type.
+    pub fn keyboard(&mut self, keys: &[Keystroke]) {
+        for k in keys {
+            let Some(key) = from_vk(k.vk, k.ch) else { continue };
+            if k.down {
+                self.send(PlayerEvent::KeyDown { key });
+                if let Some(c) = k.text() {
+                    self.send(PlayerEvent::TextInput { codepoint: c });
+                }
+                if !self.keyboard.iter().any(|&(vk, _)| vk == k.vk) {
+                    self.keyboard.push((k.vk, key));
+                }
+            } else if let Some(at) = self.keyboard.iter().position(|&(vk, _)| vk == k.vk) {
+                // Up as it went down, whatever Shift does to its character meanwhile.
+                let (_, key) = self.keyboard.swap_remove(at);
+                self.send(PlayerEvent::KeyUp { key });
+            }
+        }
+    }
+    /// A USB mouse this frame, before `input`: where it put the pointer if it moved, its buttons held
+    /// (`host::mouse_button`) and its wheel's notches.
+    pub fn usb_mouse(&mut self, at: Option<(f32, f32)>, buttons: u32, wheel: i32) {
+        self.usb = (at, buttons, wheel);
     }
     pub fn input(&mut self, pads: &Pads, dt: f32) {
         if let Some(c) = self.typing.pop_front() {
@@ -456,6 +499,7 @@ impl Session {
             }
             self.point(player, push, clicks, dt);
         }
+        self.usb_point();
         let held = std::mem::take(&mut self.held);
         for key in held.iter().filter(|k| !keys.contains(k)) {
             self.send(PlayerEvent::KeyUp { key: key.descriptor() });
@@ -500,8 +544,8 @@ impl Session {
                     continue;
                 }
             }
-            // The game's button is down while any player's is.
-            if self.clicking.iter().enumerate().any(|(p, c)| p != player && c[n]) {
+            // The game's button is down while any player's is, or the USB mouse's.
+            if self.clicking.iter().enumerate().any(|(p, c)| p != player && c[n]) || self.usb_clicking[n] {
                 continue;
             }
             self.move_mouse(player);
@@ -510,9 +554,53 @@ impl Session {
         }
     }
     fn move_mouse(&mut self, player: usize) {
-        if self.mouse != self.pointers[player] {
-            self.mouse = self.pointers[player];
+        self.move_mouse_to(self.pointers[player]);
+    }
+    fn move_mouse_to(&mut self, at: (f32, f32)) {
+        if self.mouse != at {
+            self.mouse = at;
             self.send(PlayerEvent::MouseMove { x: self.mouse.0.into(), y: self.mouse.1.into() });
+        }
+    }
+    /// The USB mouse's pointer: moved, clicking and turning the wheel as `usb_mouse` said.
+    fn usb_point(&mut self) {
+        let (at, buttons, wheel) = std::mem::take(&mut self.usb);
+        let now = Instant::now();
+        if let Some((x, y)) = at {
+            let (left, top, right, bottom) = self.shown;
+            self.usb_at = (x.clamp(left, right), y.clamp(top, bottom));
+            self.usb_pointed = Some(now);
+            self.move_mouse_to(self.usb_at);
+        }
+        if wheel != 0 {
+            self.usb_pointed = Some(now);
+            self.move_mouse_to(self.usb_at);
+            self.send(PlayerEvent::MouseWheel { delta: MouseWheelDelta::Lines(wheel.into()) });
+        }
+        for (n, (button, bit)) in [(MouseButton::Left, host::mouse_button::LEFT), (MouseButton::Right, host::mouse_button::RIGHT)].into_iter().enumerate() {
+            let down = buttons & bit != 0;
+            if down == self.usb_clicking[n] {
+                continue;
+            }
+            self.usb_clicking[n] = down;
+            self.usb_pointed = Some(now);
+            if n == 0 {
+                let (x, y) = self.usb_at;
+                if down && self.button.is_some_and(|(bx, by, bw, bh)| x >= bx && x < bx + bw && y >= by && y < by + bh) {
+                    self.usb_on_button = true;
+                    self.button_pressed = true;
+                    continue;
+                }
+                if !down && std::mem::take(&mut self.usb_on_button) {
+                    continue;
+                }
+            }
+            if self.clicking.iter().any(|c| c[n]) {
+                continue;
+            }
+            self.move_mouse_to(self.usb_at);
+            let (x, y) = (self.mouse.0.into(), self.mouse.1.into());
+            self.send(if down { PlayerEvent::MouseDown { x, y, button, index: None } } else { PlayerEvent::MouseUp { x, y, button } });
         }
     }
     /// Runs the game up to now. Whether it has something new to show.
@@ -531,7 +619,7 @@ impl Session {
         let (right, bottom) = ((shown.x_max.to_pixels() as f32 - 1.0).min(WIDTH - 1.0), (shown.y_max.to_pixels() as f32 - 1.0).min(HEIGHT - 1.0));
         if left < right && top < bottom && self.shown != (left, top, right, bottom) {
             self.shown = (left, top, right, bottom);
-            for at in &mut self.pointers {
+            for at in self.pointers.iter_mut().chain([&mut self.usb_at]) {
                 *at = (at.0.clamp(left, right), at.1.clamp(top, bottom));
             }
         }

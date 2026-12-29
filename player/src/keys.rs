@@ -52,6 +52,86 @@ impl Key {
     }
 }
 
+/// A USB keyboard's key for Ruffle, from its Windows virtual key (Flash's key codes) and the character it types.
+pub fn from_vk(vk: u16, ch: Option<char>) -> Option<KeyDescriptor> {
+    use KeyLocation::{Left, Numpad, Right, Standard};
+    let typed = |physical, plain: char| KeyDescriptor {
+        physical_key: physical,
+        logical_key: LogicalKey::Character(ch.filter(|c| !c.is_control()).unwrap_or(plain)),
+        key_location: Standard,
+    };
+    let named = |physical, logical, key_location| KeyDescriptor { physical_key: physical, logical_key: LogicalKey::Named(logical), key_location };
+    let pad = |physical, plain: char| KeyDescriptor { key_location: Numpad, ..typed(physical, plain) };
+    const LETTERS: [PhysicalKey; 26] = [
+        PhysicalKey::KeyA, PhysicalKey::KeyB, PhysicalKey::KeyC, PhysicalKey::KeyD, PhysicalKey::KeyE, PhysicalKey::KeyF,
+        PhysicalKey::KeyG, PhysicalKey::KeyH, PhysicalKey::KeyI, PhysicalKey::KeyJ, PhysicalKey::KeyK, PhysicalKey::KeyL,
+        PhysicalKey::KeyM, PhysicalKey::KeyN, PhysicalKey::KeyO, PhysicalKey::KeyP, PhysicalKey::KeyQ, PhysicalKey::KeyR,
+        PhysicalKey::KeyS, PhysicalKey::KeyT, PhysicalKey::KeyU, PhysicalKey::KeyV, PhysicalKey::KeyW, PhysicalKey::KeyX,
+        PhysicalKey::KeyY, PhysicalKey::KeyZ,
+    ];
+    const DIGITS: [PhysicalKey; 10] = [
+        PhysicalKey::Digit0, PhysicalKey::Digit1, PhysicalKey::Digit2, PhysicalKey::Digit3, PhysicalKey::Digit4,
+        PhysicalKey::Digit5, PhysicalKey::Digit6, PhysicalKey::Digit7, PhysicalKey::Digit8, PhysicalKey::Digit9,
+    ];
+    const NUMPAD: [PhysicalKey; 10] = [
+        PhysicalKey::Numpad0, PhysicalKey::Numpad1, PhysicalKey::Numpad2, PhysicalKey::Numpad3, PhysicalKey::Numpad4,
+        PhysicalKey::Numpad5, PhysicalKey::Numpad6, PhysicalKey::Numpad7, PhysicalKey::Numpad8, PhysicalKey::Numpad9,
+    ];
+    const F: [(PhysicalKey, NamedKey); 12] = [
+        (PhysicalKey::F1, NamedKey::F1), (PhysicalKey::F2, NamedKey::F2), (PhysicalKey::F3, NamedKey::F3),
+        (PhysicalKey::F4, NamedKey::F4), (PhysicalKey::F5, NamedKey::F5), (PhysicalKey::F6, NamedKey::F6),
+        (PhysicalKey::F7, NamedKey::F7), (PhysicalKey::F8, NamedKey::F8), (PhysicalKey::F9, NamedKey::F9),
+        (PhysicalKey::F10, NamedKey::F10), (PhysicalKey::F11, NamedKey::F11), (PhysicalKey::F12, NamedKey::F12),
+    ];
+    Some(match vk {
+        0x41..=0x5A => typed(LETTERS[(vk - 0x41) as usize], (b'a' + (vk - 0x41) as u8) as char),
+        0x30..=0x39 => typed(DIGITS[(vk - 0x30) as usize], (b'0' + (vk - 0x30) as u8) as char),
+        0x60..=0x69 => pad(NUMPAD[(vk - 0x60) as usize], (b'0' + (vk - 0x60) as u8) as char),
+        0x70..=0x7B => named(F[(vk - 0x70) as usize].0, F[(vk - 0x70) as usize].1, Standard),
+        0x20 => typed(PhysicalKey::Space, ' '),
+        0x08 => named(PhysicalKey::Backspace, NamedKey::Backspace, Standard),
+        0x09 => named(PhysicalKey::Tab, NamedKey::Tab, Standard),
+        0x0D => named(PhysicalKey::Enter, NamedKey::Enter, Standard),
+        0x10 | 0xA0 => named(PhysicalKey::ShiftLeft, NamedKey::Shift, Left),
+        0xA1 => named(PhysicalKey::ShiftRight, NamedKey::Shift, Right),
+        0x11 | 0xA2 => named(PhysicalKey::ControlLeft, NamedKey::Control, Left),
+        0xA3 => named(PhysicalKey::ControlRight, NamedKey::Control, Right),
+        0x12 | 0xA4 => named(PhysicalKey::AltLeft, NamedKey::Alt, Left),
+        0xA5 => named(PhysicalKey::AltRight, NamedKey::Alt, Right),
+        0x14 => named(PhysicalKey::CapsLock, NamedKey::CapsLock, Standard),
+        0x1B => named(PhysicalKey::Escape, NamedKey::Escape, Standard),
+        0x21 => named(PhysicalKey::PageUp, NamedKey::PageUp, Standard),
+        0x22 => named(PhysicalKey::PageDown, NamedKey::PageDown, Standard),
+        0x23 => named(PhysicalKey::End, NamedKey::End, Standard),
+        0x24 => named(PhysicalKey::Home, NamedKey::Home, Standard),
+        0x25 => named(PhysicalKey::ArrowLeft, NamedKey::ArrowLeft, Standard),
+        0x26 => named(PhysicalKey::ArrowUp, NamedKey::ArrowUp, Standard),
+        0x27 => named(PhysicalKey::ArrowRight, NamedKey::ArrowRight, Standard),
+        0x28 => named(PhysicalKey::ArrowDown, NamedKey::ArrowDown, Standard),
+        0x2D => named(PhysicalKey::Insert, NamedKey::Insert, Standard),
+        0x2E => named(PhysicalKey::Delete, NamedKey::Delete, Standard),
+        0x90 => named(PhysicalKey::NumLock, NamedKey::NumLock, Numpad),
+        0x6A => pad(PhysicalKey::NumpadMultiply, '*'),
+        0x6B => pad(PhysicalKey::NumpadAdd, '+'),
+        0x6D => pad(PhysicalKey::NumpadSubtract, '-'),
+        0x6E => pad(PhysicalKey::NumpadDecimal, '.'),
+        0x6F => pad(PhysicalKey::NumpadDivide, '/'),
+        0xBA => typed(PhysicalKey::Semicolon, ';'),
+        0xBB => typed(PhysicalKey::Equal, '='),
+        0xBC => typed(PhysicalKey::Comma, ','),
+        0xBD => typed(PhysicalKey::Minus, '-'),
+        0xBE => typed(PhysicalKey::Period, '.'),
+        0xBF => typed(PhysicalKey::Slash, '/'),
+        0xC0 => typed(PhysicalKey::Backquote, '`'),
+        0xDB => typed(PhysicalKey::BracketLeft, '['),
+        0xDC => typed(PhysicalKey::Backslash, '\\'),
+        0xDD => typed(PhysicalKey::BracketRight, ']'),
+        0xDE => typed(PhysicalKey::Quote, '\''),
+        0xE2 => typed(PhysicalKey::IntlBackslash, '\\'),
+        _ => return None,
+    })
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Stick {
     Mouse,

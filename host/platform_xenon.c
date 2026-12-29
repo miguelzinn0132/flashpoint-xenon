@@ -9,6 +9,7 @@
 #include <xsdk/audio.h>
 #include <xsdk/kernel.h>
 #include <xsdk/log.h>
+#include <xsdk/mouse.h>
 #include <xsdk/net.h>
 #include <xsdk/thread.h>
 // xsdk-edge's swap: the game's pages go to a file beside the .xex when the console runs short (xsdk/swap.h).
@@ -497,6 +498,31 @@ void platform_frame(unsigned frame, const uint8_t *p, uint32_t w, uint32_t h) {
 }
 
 // The sticks and buttons as SDL numbers them.
+// A USB mouse, through xsdk's hooks on the kernel's HID driver (include/xsdk/mouse.h): only on kernel 17559.
+bool platform_mouse_open(void) {
+	return xsdk_mouse_open();
+}
+bool platform_mouse(int32_t state[5]) {
+	XsdkMouseState s;
+	xsdk_mouse_take(&s);
+	state[0] = s.dx, state[1] = s.dy, state[2] = s.wheel, state[3] = (int32_t)s.buttons, state[4] = (int32_t)s.mice;
+	return s.mice != 0;
+}
+// A USB keyboard's next key through XAM (tests/probe_keystroke.c in xsdk-edge); without a keyboard it's asked once a
+// second, as asking after an empty port is slow.
+bool platform_key(uint32_t key[3]) {
+	static uint64_t next;
+	struct timespec t;
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	const uint64_t now = (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000;
+	if (now < next) return false;
+	INPUT_KEYSTROKE k;
+	const uint32_t result = XamInputGetKeystroke(INPUT_USER_ANY, INPUT_FLAG_KEYBOARD, &k);
+	if (result == ERROR_DEVICE_NOT_CONNECTED) next = now + 1000;
+	if (result != ERROR_SUCCESS) return false;
+	key[0] = k.virtual_key, key[1] = k.unicode, key[2] = k.flags;
+	return true;
+}
 bool platform_pad(unsigned index, int32_t state[7]) {
 	if (script_lines) {
 		memset(state, 0, 7 * sizeof *state);

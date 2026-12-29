@@ -3,7 +3,8 @@
 
 use crate::catalog::{self, Details, Entry, Field, Found, LISTED, PAGE, Query, Sort};
 use crate::gfx::{Affine, Draw, HEIGHT, Pass, Square, WIDTH};
-use crate::host::{Texture, button::*};
+use crate::cursor::Cursor;
+use crate::host::{Keystroke, Texture, button::*, mouse_button, vk};
 use crate::keys::{BACKSPACE, ENTER, ESCAPE, Key};
 use crate::menu::{Menu, Outcome};
 use crate::library::{self, Install};
@@ -671,6 +672,37 @@ impl Browser {
         });
     }
 
+    /// Whether the search's keyboard is open, which takes a USB keyboard's keys as they are (`type_keys`), not as the
+    /// controller's buttons.
+    pub fn typing(&self) -> bool {
+        matches!(self.overlay, Overlay::Keyboard { .. })
+    }
+    /// A USB keyboard's keys: typed into the search's keyboard, or a letter opens it with that letter.
+    pub fn type_keys(&mut self, keys: &[Keystroke], settings: &mut Settings) {
+        for k in keys.iter().filter(|k| k.down) {
+            match &mut self.overlay {
+                Overlay::Keyboard { text, caret, .. } => match type_key(text, caret, k, 60) {
+                    Some(true) => {
+                        self.text = text.iter().collect();
+                        self.overlay = Overlay::None;
+                        self.focus = Focus::Grid;
+                        self.new_search(settings);
+                    }
+                    Some(false) => self.overlay = Overlay::None,
+                    None => {}
+                },
+                Overlay::None => {
+                    if let Some(c) = k.text().filter(|c| !c.is_whitespace()) {
+                        self.open_keyboard();
+                        if let Overlay::Keyboard { text, caret, .. } = &mut self.overlay {
+                            edit(text, caret, Key::Char(c), 60);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     /// `pressed` has the buttons newly down, with the D-pad and left stick repeating while held.
     pub fn input(&mut self, pressed: u32, details_push: f32, settings: &mut Settings) {
         match &mut self.overlay {
@@ -995,6 +1027,88 @@ impl Browser {
         }
     }
 
+    /// A USB mouse: a click on a game picks it and a click on the one picked plays it, a right click on one opens its
+    /// options, a click on anything else chooses it, and a right click elsewhere goes back. The wheel turns the
+    /// games' pages, or scrolls the details or notes it's over. The controller's buttons that stand for it, for `input`.
+    pub fn mouse(&mut self, cursor: &Cursor) -> u32 {
+        if let Overlay::Menu(menu) = &mut self.overlay {
+            return menu.mouse(cursor);
+        }
+        let mut press = 0;
+        if cursor.wheel != 0 {
+            let notches = cursor.wheel as f32;
+            match scroll_at(cursor.at) {
+                Some(Hit::Details) => self.details_scroll = (self.details_scroll - notches * 60.0).clamp(0.0, (self.details_height - self.details_room).max(0.0)),
+                Some(Hit::Notes) => self.notes_scroll = (self.notes_scroll - notches * 60.0).clamp(0.0, (self.notes_height - NOTES_ROOM).max(0.0)),
+                Some(Hit::Grid) if matches!(self.overlay, Overlay::None) => {
+                    self.focus = Focus::Grid;
+                    press |= if cursor.wheel > 0 { LB } else { RB };
+                }
+                Some(Hit::List) => press |= if cursor.wheel > 0 { UP } else { DOWN },
+                _ => {}
+            }
+        }
+        let under = hit_at(cursor.at);
+        if cursor.pressed & mouse_button::LEFT != 0 {
+            press |= match under {
+                Some(Hit::Press(buttons)) => buttons,
+                Some(Hit::Tile(n)) if self.focus == Focus::Grid && self.selected == n => A,
+                Some(Hit::Tile(n)) => {
+                    self.focus = Focus::Grid;
+                    self.select(n);
+                    0
+                }
+                Some(Hit::Bar(n)) => {
+                    self.focus = Focus::Bar(n);
+                    A
+                }
+                Some(Hit::Play) => {
+                    self.focus = Focus::Play;
+                    A
+                }
+                Some(Hit::Tag(n)) => {
+                    self.focus = Focus::Tag(n);
+                    A
+                }
+                Some(Hit::Shot) => {
+                    self.focus = Focus::Shot;
+                    A
+                }
+                Some(Hit::Choice(n)) => match &mut self.overlay {
+                    Overlay::Choose { at, .. } => {
+                        *at = n;
+                        A
+                    }
+                    _ => 0,
+                },
+                Some(Hit::Key(r, n)) => match &mut self.overlay {
+                    Overlay::Keyboard { row, column, .. } => {
+                        (*row, *column) = (r, n);
+                        A
+                    }
+                    _ => 0,
+                },
+                _ => 0,
+            };
+        }
+        if cursor.pressed & mouse_button::RIGHT != 0 {
+            press |= match under {
+                Some(Hit::Tile(n)) if matches!(self.overlay, Overlay::None) => {
+                    self.focus = Focus::Grid;
+                    self.select(n);
+                    X
+                }
+                // Back to the games, from the bar or the details.
+                Some(Hit::Bar(_) | Hit::Play | Hit::Tag(_) | Hit::Shot) => B,
+                _ if matches!(self.overlay, Overlay::None) && self.focus != Focus::Grid => B,
+                // Not the launcher's exit, from the games themselves.
+                _ if matches!(self.overlay, Overlay::None) => 0,
+                _ => B,
+            };
+        }
+        press
+    }
+
     pub fn update(&mut self, settings: &Settings) -> Action {
         self.frame += 1;
         self.receive();
@@ -1053,7 +1167,7 @@ impl Browser {
         } else {
             hints.to_string()
         };
-        c.write(p, &hints, style(15), GRID.0, 690.0, 880.0, DIM);
+        c.hints(p, &hints, style(15), GRID.0, 690.0, 880.0, DIM);
         let total = match (self.installed_only(), self.total) {
             (true, _) => format!("{} installed", self.count()),
             (false, Some(n)) => format!("{n} games"),
@@ -1067,6 +1181,7 @@ impl Browser {
         for (n, (x, w)) in BOXES.into_iter().enumerate() {
             c.fill(p, x, 10.0, w, 28.0, if on(n) { SELECTED } else { FIELD });
             c.frame(p, x, 10.0, w, 28.0, if on(n) { 2.0 } else { 1.0 }, if on(n) { FOCUS } else { EDGE });
+            hit(x, 10.0, w, 28.0, Hit::Bar(n));
         }
         let s = style(17);
         let (search, color) = match &self.filter {
@@ -1106,6 +1221,7 @@ impl Browser {
     fn draw_grid(&mut self, c: &mut Canvas, p: &mut Pass) {
         let (gx, gy, gw, gh) = GRID;
         c.fill(p, gx, gy, gw, gh, PANEL);
+        hit(gx, gy, gw, gh, Hit::Grid);
         let count = self.count();
         let middle = style(20).align(Align::Center).lines(4);
         if count == 0 {
@@ -1135,6 +1251,11 @@ impl Browser {
                 }
                 let x = gx + 6.0 + column as f32 * CELL.0;
                 let chosen = index == self.selected;
+                // Within the grid only, where it's cut off.
+                let (top, bottom) = ((y - 4.0).max(gy), (y + CELL.1 - 8.0).min(gy + gh));
+                if bottom > top {
+                    hit(x, top, CELL.0, bottom - top, Hit::Tile(index));
+                }
                 if chosen {
                     c.fill(p, x, y - 4.0, CELL.0, CELL.1 - 4.0, SELECTED);
                     if self.focus == Focus::Grid {
@@ -1188,6 +1309,7 @@ impl Browser {
         y += 22.0;
         let (label, color) = if installed { ("Play", rgb(0x1fb141)) } else { ("Download & Play", FOCUS) };
         c.button(p, label, x + 2.0, y, w - 4.0, 40.0, color);
+        hit(x, y - 2.0, w, 44.0, Hit::Play);
         if self.focus == Focus::Play {
             c.frame(p, x - 1.0, y - 3.0, w + 2.0, 46.0, 3.0, WHITE);
         }
@@ -1215,6 +1337,14 @@ impl Browser {
             None
         };
         p.scissor(x, top, w, 682.0 - top);
+        hit(x, top, w, 682.0 - top, Hit::Details);
+        // Things to click there, within what's shown.
+        let shown = |hy: f32, hh: f32, what: Hit| {
+            let (from, to) = (hy.max(top), (hy + hh).min(682.0));
+            if to > from {
+                hit(x, from, w, to - from, what);
+            }
+        };
         y -= self.details_scroll;
         match self.details.get(&entry.id) {
             Some(Slot::Ready(d)) => {
@@ -1244,6 +1374,9 @@ impl Browser {
                             let on = chosen && self.focus == Focus::Tag(link);
                             link += usize::from(chosen);
                             let height = style(15).line_height();
+                            if chosen {
+                                shown(y, height, Hit::Tag(link - 1));
+                            }
                             if on {
                                 c.fill(p, x + indent, y, w - indent, height, SELECTED);
                                 c.frame(p, x + indent + 1.0, y + 1.0, w - indent - 2.0, height - 2.0, 1.0, FOCUS);
@@ -1289,6 +1422,7 @@ impl Browser {
                         }
                     }
                     let focused = self.focus == Focus::Shot;
+                    shown(y, h, Hit::Shot);
                     if let Some(t) = self.picture(format!("{}-s", entry.id), String::new, 0, false) {
                         c.fit(p, t, x, y, w, h);
                         if focused {
@@ -1316,6 +1450,8 @@ impl Browser {
         if let Overlay::Shot = self.overlay {
             let Some(entry) = self.entry(self.selected) else { return };
             c.fill(p, 0.0, 0.0, WIDTH, HEIGHT, [0.0, 0.0, 0.0, 0.85]);
+            hit(0.0, 0.0, WIDTH, HEIGHT, Hit::Panel);
+            hit(0.0, 0.0, WIDTH, HEIGHT, Hit::Press(B));
             // A larger copy when it comes, the small one till then.
             let large = self.picture(format!("{}-S", entry.id), || catalog::screenshot(&entry.id), 1280, true).is_some();
             let name = format!("{}-{}", entry.id, if large { "S" } else { "s" });
@@ -1331,10 +1467,16 @@ impl Browser {
                 let (choices, chosen) = self.choices(*which, settings);
                 let (x, w) = BOXES[*which];
                 let (y, h) = (40.0, choices.len() as f32 * ROW + 4.0);
+                // A click away from it closes it.
+                hit(0.0, 0.0, WIDTH, HEIGHT, Hit::Panel);
+                hit(0.0, 0.0, WIDTH, HEIGHT, Hit::Press(B));
+                hit(x, y, w, h, Hit::Panel);
+                hit(x, y, w, h, Hit::List);
                 c.fill(p, x, y, w, h, PANEL);
                 c.frame(p, x, y, w, h, 1.0, FOCUS);
                 for (n, choice) in choices.iter().enumerate() {
                     let ry = y + 2.0 + n as f32 * ROW;
+                    hit(x, ry, w, ROW, Hit::Choice(n));
                     if n == *at {
                         c.fill(p, x + 2.0, ry, w - 4.0, ROW, SELECTED);
                         c.frame(p, x + 2.0, ry, w - 4.0, ROW, 1.0, FOCUS);
@@ -1467,6 +1609,8 @@ fn tag_icon(c: &Canvas, p: &mut Pass, x: f32, y: f32, tag: &str) {
 }
 pub fn shade(c: &Canvas, p: &mut Pass) {
     c.fill(p, 0.0, 0.0, WIDTH, HEIGHT, [0.0, 0.0, 0.0, 0.62]);
+    // What's under it isn't to click.
+    hit(0.0, 0.0, WIDTH, HEIGHT, Hit::Panel);
 }
 /// The height an update's notes have in their dialog.
 const NOTES_ROOM: f32 = 250.0;
@@ -1485,6 +1629,7 @@ impl Browser {
         self.notes_height = c.text.measure(notes, s, w - 80.0).1;
         self.notes_scroll = self.notes_scroll.clamp(0.0, (self.notes_height - room).max(0.0));
         p.scissor(x + 30.0, top, w - 60.0, room);
+        hit(x, top, w, room, Hit::Notes);
         c.write(p, notes, s, x + 36.0, top - self.notes_scroll, w - 80.0, SOFT);
         p.no_scissor();
         let scrolls = self.notes_height > room;
@@ -1496,7 +1641,7 @@ impl Browser {
             c.fill(p, x + w - 26.0, at, 4.0, bar, TITLE);
         }
         let hints = if scrolls { format!("{hints}      Right stick  Scroll") } else { hints.to_string() };
-        c.write(p, &hints, style(15).align(Align::Center), x + 20.0, y + h - 36.0, w - 40.0, TITLE);
+        c.hints(p, &hints, style(15).align(Align::Center), x + 20.0, y + h - 36.0, w - 40.0, TITLE);
     }
 }
 
@@ -1506,9 +1651,68 @@ fn dialog(c: &mut Canvas, p: &mut Pass, title: &str, text: &str, hints: &str) {
     c.frame(p, 360.0, 250.0, 560.0, 220.0, 1.0, rgb(0x66666a));
     c.write(p, title, style(22).bold().align(Align::Center), 380.0, 268.0, 520.0, WHITE);
     c.write(p, text, style(17).align(Align::Center).lines(4), 390.0, 312.0, 500.0, SOFT);
-    c.write(p, hints, style(15).align(Align::Center), 380.0, 438.0, 520.0, TITLE);
+    c.hints(p, hints, style(15).align(Align::Center), 380.0, 438.0, 520.0, TITLE);
 }
 
+/// Whether the keyboard was used last, not the controller: the hints then name its keys.
+pub static KEYBOARD_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn keyboard_used() -> bool {
+    KEYBOARD_USED.load(std::sync::atomic::Ordering::Relaxed)
+}
+/// Notes which was used last: a key went down, or the controller's buttons or sticks moved.
+pub fn note_input(keys: &crate::host::Keys, pad: &crate::host::Pad, pressed: u32) {
+    let ordering = std::sync::atomic::Ordering::Relaxed;
+    if keys.list.iter().any(|k| k.down) {
+        KEYBOARD_USED.store(true, ordering);
+    } else if pressed & pad.buttons != 0 || pad.left.0.hypot(pad.left.1) > 0.5 || pad.right.0.hypot(pad.right.1) > 0.5 {
+        KEYBOARD_USED.store(false, ordering);
+    }
+}
+/// Hints such as "A  Play      B  Exit" with the keyboard's keys, if it was used last: "Enter  Play      Esc  Exit".
+pub fn hints(text: &str) -> std::borrow::Cow<'_, str> {
+    if !keyboard_used() {
+        return text.into();
+    }
+    let parts: Vec<String> = text
+        .split("      ")
+        .filter_map(|part| {
+            let Some((label, what)) = part.split_once("  ") else { return Some(part.to_string()) };
+            let label = match label {
+                "A" | "Start" => "Enter",
+                "B" => "Esc",
+                "X" => "Tab",
+                "Y" => "Space",
+                "Select" => "F1",
+                "LB / RB" => "PgUp / PgDn",
+                "Right stick" => "Home / End",
+                label => label,
+            };
+            Some(format!("{label}  {what}"))
+        })
+        .collect();
+    parts.join("      ").into()
+}
+/// What a key does to a text being typed: edits it, or says it's done (true) or given up (false).
+pub fn type_key(text: &mut Vec<char>, caret: &mut usize, k: &Keystroke, most: usize) -> Option<bool> {
+    match k.vk {
+        vk::ENTER => return Some(true),
+        vk::ESCAPE => return Some(false),
+        vk::BACKSPACE => edit(text, caret, BACKSPACE, most),
+        vk::DELETE if *caret < text.len() => {
+            text.remove(*caret);
+        }
+        vk::LEFT => *caret = caret.saturating_sub(1),
+        vk::RIGHT => *caret = (*caret + 1).min(text.len()),
+        vk::HOME => *caret = 0,
+        vk::END => *caret = text.len(),
+        _ => {
+            if let Some(c) = k.text() {
+                edit(text, caret, Key::Char(c), most);
+            }
+        }
+    }
+    None
+}
 /// Types or deletes a letter at the caret, in a text of `most` letters at most.
 pub fn edit(text: &mut Vec<char>, caret: &mut usize, key: Key, most: usize) {
     match key {
@@ -1573,17 +1777,147 @@ pub fn draw_keyboard(c: &mut Canvas, p: &mut Pass, title: &str, text: &[char], c
     c.write(p, &all, style(20), x + 30.0 - moved, y + 51.0, 2000.0, WHITE);
     c.fill(p, (x + 30.0 - moved + at).round(), y + 53.0, 2.0, 22.0, FOCUS);
     p.no_scissor();
-    let mut key = |c: &mut Canvas, kx: f32, ky: f32, kw: f32, label: &str, on: bool| {
+    hit(x, y, w, 400.0, Hit::Panel);
+    let mut key = |c: &mut Canvas, kx: f32, ky: f32, kw: f32, label: &str, on: bool, place: (usize, usize)| {
         c.fill(p, kx, ky, kw, 44.0, if on { FOCUS } else { FIELD });
+        hit(kx, ky, kw, 44.0, Hit::Key(place.0, place.1));
         c.write(p, label, style(20).align(Align::Center), kx, ky + 9.0, kw, if on { EDGE } else { WHITE });
     };
     for (r, letters) in LETTERS.iter().enumerate() {
         for (n, letter) in letters.chars().enumerate() {
-            key(c, x + 20.0 + n as f32 * 64.0, y + 98.0 + r as f32 * 50.0, 58.0, &letter.to_string(), (r, n) == (row, column));
+            key(c, x + 20.0 + n as f32 * 64.0, y + 98.0 + r as f32 * 50.0, 58.0, &letter.to_string(), (r, n) == (row, column), (r, n));
         }
     }
     for (n, (label, kx, kw)) in [("Delete", 0.0, 186.0), ("Space", 192.0, 250.0), ("Done", 448.0, 186.0)].into_iter().enumerate() {
-        key(c, x + 20.0 + kx, y + 298.0, kw, label, (LETTERS.len(), n) == (row, column));
+        key(c, x + 20.0 + kx, y + 298.0, kw, label, (LETTERS.len(), n) == (row, column), (LETTERS.len(), n));
     }
-    c.write(p, "A  Type      X  Delete      Y  Space      LB / RB  Move in the text      Start  Done      B  Cancel", style(15).align(Align::Center), x, y + 364.0, w, DIM);
+    // The keyboard types into it as it is.
+    let hints = if keyboard_used() {
+        "Type  Letters      Backspace  Delete      Left / Right  Move in the text      Enter  Done      Esc  Cancel"
+    } else {
+        "A  Type      X  Delete      Y  Space      LB / RB  Move in the text      Start  Done      B  Cancel"
+    };
+    c.hints(p, hints, style(15).align(Align::Center), x, y + 364.0, w, DIM);
+}
+
+/// What's under a USB mouse's pointer: each thing to click is put down with its box as it's drawn (`hit`), the last
+/// drawn on top, and a click goes to the one on top the next frame.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Hit {
+    /// Stands for controller buttons, as a hint does: a click presses them.
+    Press(u32),
+    Tile(usize),
+    Bar(usize),
+    Play,
+    Tag(usize),
+    Shot,
+    /// A drop-down's choice.
+    Choice(usize),
+    /// A menu's option, and a control on the controls page.
+    Item(usize),
+    Control(usize),
+    /// A key of the keyboard remaps are chosen from, and of the on-screen keyboard, by row and column.
+    Pick(usize, usize),
+    Key(usize, usize),
+    /// Places the wheel scrolls: the games, a game's details, an update's notes, and a list it moves along.
+    Grid,
+    Details,
+    Notes,
+    List,
+    /// A panel, which takes clicks that would go to what's under it.
+    Panel,
+}
+type HitBox = (f32, f32, f32, f32, Hit);
+thread_local!(static HITS: std::cell::RefCell<(Vec<HitBox>, Vec<HitBox>)> = const { std::cell::RefCell::new((Vec::new(), Vec::new())) });
+/// A thing to click, drawn this frame.
+pub fn hit(x: f32, y: f32, w: f32, h: f32, what: Hit) {
+    HITS.with_borrow_mut(|(now, _)| now.push((x, y, w, h, what)));
+}
+/// A frame drawn: its things are the ones clicks go to.
+pub fn hits_drawn() {
+    HITS.with_borrow_mut(|(now, last)| {
+        std::mem::swap(now, last);
+        now.clear();
+    });
+}
+/// What's under a point, from the top: nothing on top of a panel goes past it.
+pub fn hits_at(at: (f32, f32)) -> Vec<Hit> {
+    HITS.with_borrow(|(_, last)| {
+        let mut found = Vec::new();
+        for &(x, y, w, h, what) in last.iter().rev() {
+            if at.0 >= x && at.0 < x + w && at.1 >= y && at.1 < y + h {
+                found.push(what);
+                if what == Hit::Panel {
+                    break;
+                }
+            }
+        }
+        found
+    })
+}
+/// The thing to click on top at a point: not a place to scroll or a panel.
+pub fn hit_at(at: (f32, f32)) -> Option<Hit> {
+    hits_at(at).into_iter().take_while(|h| *h != Hit::Panel).find(|h| !matches!(h, Hit::Grid | Hit::Details | Hit::Notes | Hit::List))
+}
+/// The place to scroll at a point, if there's one.
+pub fn scroll_at(at: (f32, f32)) -> Option<Hit> {
+    hits_at(at).into_iter().find(|h| matches!(h, Hit::Grid | Hit::Details | Hit::Notes | Hit::List))
+}
+/// The buttons a hint's label stands for, and for a pair such as "LB / RB", each half's.
+fn hint_buttons(label: &str) -> Option<(u32, Option<u32>)> {
+    Some(match label {
+        "A" => (A, None),
+        "B" => (B, None),
+        "X" => (X, None),
+        "Y" => (Y, None),
+        "Start" => (START, None),
+        "Select" => (BACK, None),
+        "Up" => (UP, None),
+        "Down" => (DOWN, None),
+        "LB / RB" => (LB, Some(RB)),
+        "Left / Right" => (LEFT, Some(RIGHT)),
+        "Up / Down" => (UP, Some(DOWN)),
+        _ => return None,
+    })
+}
+impl Canvas {
+    /// Hints such as "A  Play      B  Exit", in the keyboard's keys if it was used last, each one to click.
+    #[expect(clippy::too_many_arguments)]
+    pub fn hints(&mut self, p: &mut Pass, text: &str, s: Style, x: f32, y: f32, w: f32, color: Color) {
+        const GAP: &str = "      ";
+        let parts: Vec<&str> = text.split(GAP).collect();
+        let shown: Vec<String> = parts.iter().map(|part| hints(part).into_owned()).collect();
+        let gap = self.text.reach(GAP, s);
+        let widths: Vec<f32> = shown.iter().map(|t| self.text.reach(t, s)).collect();
+        let whole = widths.iter().sum::<f32>() + gap * (parts.len().saturating_sub(1)) as f32;
+        let mut at = match s.align {
+            Align::Center => x + (w - whole) / 2.0,
+            Align::Right => x + w - whole,
+            _ => x,
+        };
+        let height = s.line_height();
+        for ((part, text), width) in parts.iter().zip(&shown).zip(&widths) {
+            self.write(p, text, s.align(Align::Left), at, y, width + 1.0, color);
+            if let Some((first, second)) = part.split_once("  ").and_then(|(label, _)| hint_buttons(label)) {
+                let (hx, hy, hw, hh) = (at - gap / 3.0, y - 4.0, width + gap * 2.0 / 3.0, height + 8.0);
+                match second {
+                    Some(second) => {
+                        hit(hx, hy, hw / 2.0, hh, Hit::Press(first));
+                        hit(hx + hw / 2.0, hy, hw / 2.0, hh, Hit::Press(second));
+                    }
+                    None => hit(hx, hy, hw, hh, Hit::Press(first)),
+                }
+            }
+            at += width + gap;
+        }
+    }
+    /// A USB mouse's pointer: black edged in white, as a controller's are coloured edged in black.
+    pub fn mouse_pointer(&self, p: &mut Pass, x: f32, y: f32) {
+        for (grow, color) in [(2.0, WHITE), (0.0, rgb(0x000000))] {
+            for i in 0..16 {
+                let i = i as f32;
+                self.fill(p, x - grow * 0.5 + 1.0, y + i + 1.0 - grow * 0.5, i * 0.7 + 1.0 + grow, 1.0 + grow, color);
+            }
+        }
+    }
 }

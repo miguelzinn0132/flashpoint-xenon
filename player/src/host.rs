@@ -10,6 +10,9 @@ unsafe extern "C" {
     safe fn swap_bring_back(mb: u32) -> u32;
     fn swap_banner(rgba: *const u8, w: u32, h: u32, x: u32, y: u32);
     fn swap_overlay(state: u32, to: *mut u8) -> u32;
+    fn key_read(to: *mut u32) -> u32;
+    safe fn mouse_open() -> u32;
+    fn mouse_read(to: *mut i32) -> u32;
     fn pad_read(index: u32, to: *mut i32) -> u32;
     fn audio_queue(samples: *const f32, frames: u32);
     safe fn texture_create(w: u32, h: u32) -> u32;
@@ -146,6 +149,89 @@ pub fn read_pads() -> Pads {
     pads
 }
 
+/// A key on a USB keyboard going down (again while held, repeating) or up: its Windows virtual key, which Flash's key codes
+/// are, and the character it types.
+#[derive(Clone, Copy, Debug)]
+pub struct Keystroke {
+    pub vk: u16,
+    pub ch: Option<char>,
+    pub down: bool,
+}
+impl Keystroke {
+    /// The character it types, if it's one to type: not Enter, Tab or Backspace's.
+    pub fn text(&self) -> Option<char> {
+        self.ch.filter(|c| !c.is_control())
+    }
+}
+/// The keys that came since the last time, and the controller's buttons the keys held stand for in the launcher and
+/// the menus: the arrows for the D-pad, Enter for A, Escape for B, Tab for X, Space for Y, F1 for Back, Page Up and
+/// Down for the bumpers.
+#[derive(Default)]
+pub struct Keys {
+    pub list: Vec<Keystroke>,
+    pub buttons: u32,
+    /// Home and End held, as the right stick: -1 up, 1 down, for the launcher's details.
+    pub scroll: f32,
+}
+pub mod vk {
+    pub const BACKSPACE: u16 = 0x08;
+    pub const ENTER: u16 = 0x0D;
+    pub const ESCAPE: u16 = 0x1B;
+    pub const PAGE_UP: u16 = 0x21;
+    pub const PAGE_DOWN: u16 = 0x22;
+    pub const LEFT: u16 = 0x25;
+    pub const UP: u16 = 0x26;
+    pub const RIGHT: u16 = 0x27;
+    pub const DOWN: u16 = 0x28;
+    pub const DELETE: u16 = 0x2E;
+    pub const END: u16 = 0x23;
+    pub const HOME: u16 = 0x24;
+    pub const TAB: u16 = 0x09;
+    pub const SPACE: u16 = 0x20;
+    pub const F1: u16 = 0x70;
+}
+thread_local!(static KEYS_HELD: std::cell::RefCell<Vec<u16>> = const { std::cell::RefCell::new(Vec::new()) });
+pub fn read_keys() -> Keys {
+    let mut keys = Keys::default();
+    let mut raw = [0u32; 3];
+    while keys.list.len() < 64 && unsafe { key_read(raw.as_mut_ptr()) } != 0 {
+        let (vk, flags) = (raw[0] as u16, raw[2]);
+        let k = Keystroke { vk, ch: char::from_u32(raw[1]).filter(|&c| c != '\0'), down: flags & 1 != 0 };
+        if flags & (1 | 2) != 0 {
+            KEYS_HELD.with_borrow_mut(|held| {
+                held.retain(|&h| h != vk);
+                if k.down {
+                    held.push(vk);
+                }
+            });
+        }
+        keys.list.push(k);
+    }
+    KEYS_HELD.with_borrow(|held| {
+        for &vk in held {
+            keys.buttons |= match vk {
+                vk::UP => button::UP,
+                vk::DOWN => button::DOWN,
+                vk::LEFT => button::LEFT,
+                vk::RIGHT => button::RIGHT,
+                vk::ENTER => button::A,
+                vk::ESCAPE => button::B,
+                vk::F1 => button::BACK,
+                vk::PAGE_UP => button::LB,
+                vk::PAGE_DOWN => button::RB,
+                vk::TAB => button::X,
+                vk::SPACE => button::Y,
+                _ => 0,
+            };
+            keys.scroll += match vk {
+                vk::HOME => -1.0,
+                vk::END => 1.0,
+                _ => 0.0,
+            };
+        }
+    });
+    keys
+}
 pub const AUDIO_FRAMES: usize = 256;
 /// Queues stereo samples at 48 kHz, waiting for room.
 pub fn play(samples: &[f32; AUDIO_FRAMES * 2]) {
@@ -358,4 +444,41 @@ pub fn yuv_to_rgba(w: u32, h: u32, yuv: &[u8], rgba: &mut [u8]) {
     if luma > 0 {
         unsafe { convert_yuv(yuv.as_ptr(), yuv[luma..].as_ptr(), yuv[luma + chroma..].as_ptr(), w, h, rgba.as_mut_ptr()) }
     }
+}
+
+/// A USB mouse's movement since the last time, in its counts (right and down positive), its wheel's notches (away from
+/// the player positive), its buttons held (`mouse_button`) and whether one is plugged in. None until the hooks are in, on
+/// kernel 17559 only (include/xsdk/mouse.h in xsdk-edge): a mouse plugged in before Flashpoint started isn't seen until
+/// it's plugged in again.
+#[derive(Clone, Copy, Default)]
+pub struct Mouse {
+    pub dx: i32,
+    pub dy: i32,
+    pub wheel: i32,
+    pub buttons: u32,
+    pub plugged: bool,
+}
+pub mod mouse_button {
+    pub const LEFT: u32 = 1;
+    pub const RIGHT: u32 = 2;
+    pub const MIDDLE: u32 = 4;
+}
+thread_local!(static MOUSE_OPEN: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) });
+/// Whether a USB mouse can be used at all, its hooks put in the first time.
+pub fn mouse_there() -> bool {
+    MOUSE_OPEN.with(|open| *open.get().get_or_insert_with(|| mouse_open() != 0))
+}
+thread_local!(static MOUSE_PLUGGED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+/// Whether a USB mouse was plugged in at the last `read_mouse`.
+pub fn mouse_plugged() -> bool {
+    MOUSE_PLUGGED.get()
+}
+pub fn read_mouse() -> Mouse {
+    if !mouse_there() {
+        return Mouse::default();
+    }
+    let mut state = [0i32; 5];
+    let plugged = unsafe { mouse_read(state.as_mut_ptr()) } != 0;
+    MOUSE_PLUGGED.set(plugged);
+    Mouse { dx: state[0], dy: state[1], wheel: state[2], buttons: state[3] as u32, plugged }
 }

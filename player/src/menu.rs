@@ -1,11 +1,13 @@
 //! Options: of every game from the launcher, of one from its page, and over a game that's running.
 
 use crate::gfx::Pass;
-use crate::host::button::*;
+use crate::host::{Keystroke, button::*};
 use crate::keys::{Bind, ENTER, ESCAPE, INPUTS, Key, PLAYERS, STICK_BINDS};
-use crate::settings::{MOUSE_SPEEDS, QUALITIES, Settings, quality_name};
+use crate::cursor::Cursor;
+use crate::host::mouse_button;
+use crate::settings::{ACCELERATIONS, MOUSE_SPEEDS, QUALITIES, Settings, USB_SENSITIVITIES, quality_name};
 use crate::text::{Align, style};
-use crate::ui::{self, Canvas, DIM, EDGE, FIELD, FOCUS, PANEL, SOFT, TITLE, WHITE};
+use crate::ui::{self, Canvas, DIM, EDGE, FIELD, FOCUS, Hit, PANEL, SOFT, TITLE, WHITE};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Item {
@@ -19,6 +21,10 @@ enum Item {
     Nsfw,
     Fps,
     Swap,
+    Mouse,
+    UsbSensitivity,
+    UsbAcceleration,
+    UsbRaw,
     Type,
     Restart,
     Remove,
@@ -56,8 +62,9 @@ pub struct Menu {
     page: Page,
     /// Whether it's only the keyboard, opened from the game.
     only_keyboard: bool,
-    /// The options and place to go back to, from the graphics options.
+    /// The options and place to go back to, from the graphics or the mouse's options, and which those are.
     outer: Option<(Vec<Item>, usize)>,
+    inner: &'static str,
 }
 /// The controls are in two columns of this many, the last place being the button that resets them.
 /// The controls page: the inputs, then the mouse speed and going back to the default controls, in two columns.
@@ -69,13 +76,13 @@ const KEYBOARD: Page = Page::Type { row: 1, column: 0, text: Vec::new(), caret: 
 
 impl Menu {
     fn new(game: Option<(&str, &str)>, items: Vec<Item>) -> Self {
-        Self { game: game.map(|g| (g.0.to_string(), g.1.to_string())), items, at: 0, page: Page::Options, only_keyboard: false, outer: None }
+        Self { game: game.map(|g| (g.0.to_string(), g.1.to_string())), items, at: 0, page: Page::Options, only_keyboard: false, outer: None, inner: "" }
     }
     pub fn every_game() -> Self {
-        Self::new(None, vec![Item::Controls, Item::Graphics, Item::Nsfw, Item::Exit, Item::Back])
+        Self::new(None, vec![Item::Controls, Item::Graphics, Item::Mouse, Item::Nsfw, Item::Exit, Item::Back])
     }
     pub fn of_game(id: &str, title: &str, installed: bool, saved: bool) -> Self {
-        let mut items = vec![Item::Play, Item::Favorite, Item::Controls, Item::Graphics];
+        let mut items = vec![Item::Play, Item::Favorite, Item::Controls, Item::Graphics, Item::Mouse];
         if saved {
             items.push(Item::DeleteSaves);
         }
@@ -86,7 +93,7 @@ impl Menu {
         Self::new(Some((id, title)), items)
     }
     pub fn running(id: &str, title: &str) -> Self {
-        Self::new(Some((id, title)), vec![Item::Resume, Item::Controls, Item::Graphics, Item::Type, Item::Restart, Item::Exit])
+        Self::new(Some((id, title)), vec![Item::Resume, Item::Controls, Item::Graphics, Item::Mouse, Item::Type, Item::Restart, Item::Exit])
     }
     pub fn keyboard(id: &str, title: &str) -> Self {
         Self { page: KEYBOARD, only_keyboard: true, ..Self::running(id, title) }
@@ -131,6 +138,18 @@ impl Menu {
                     settings.set_quality(id, QUALITIES[(n + step) % QUALITIES.len()].0);
                 } else if item == Item::Recompiler && pressed & (LEFT | RIGHT | A) != 0 {
                     settings.set_recompiler(id, !settings.recompiler(id));
+                } else if item == Item::UsbSensitivity && pressed & (LEFT | RIGHT | A) != 0 {
+                    let now = settings.usb_sensitivity;
+                    settings.usb_sensitivity = if pressed & LEFT != 0 { now.saturating_sub(1).max(1) } else { (now + 1).min(USB_SENSITIVITIES) };
+                    settings.save();
+                } else if item == Item::UsbAcceleration && pressed & (LEFT | RIGHT | A) != 0 {
+                    let count = ACCELERATIONS.len() as u8;
+                    let step = if pressed & LEFT != 0 { count - 1 } else { 1 };
+                    settings.usb_acceleration = (settings.usb_acceleration + step) % count;
+                    settings.save();
+                } else if item == Item::UsbRaw && pressed & (LEFT | RIGHT | A) != 0 {
+                    settings.usb_raw = !settings.usb_raw;
+                    settings.save();
                 } else if pressed & A != 0 {
                     match item {
                         Item::Resume | Item::Back => return Outcome::Close,
@@ -144,6 +163,13 @@ impl Menu {
                             }
                             self.outer = Some((std::mem::replace(&mut self.items, items), self.at));
                             self.at = 0;
+                            self.inner = "Graphics";
+                        }
+                        Item::Mouse => {
+                            let items = vec![Item::UsbSensitivity, Item::UsbAcceleration, Item::UsbRaw, Item::Back];
+                            self.outer = Some((std::mem::replace(&mut self.items, items), self.at));
+                            self.at = 0;
+                            self.inner = "Mouse settings";
                         }
                         Item::Nsfw => return Outcome::Nsfw,
                         Item::Fps => {
@@ -160,7 +186,7 @@ impl Menu {
                         Item::Remove => return Outcome::Remove,
                         Item::DeleteSaves => return Outcome::DeleteSaves,
                         Item::Exit => return Outcome::Exit,
-                        Item::Quality | Item::Recompiler => {}
+                        Item::Quality | Item::Recompiler | Item::UsbSensitivity | Item::UsbAcceleration | Item::UsbRaw => {}
                     }
                 }
             }
@@ -263,12 +289,83 @@ impl Menu {
         Outcome::Stay
     }
 
+    /// A USB mouse: its wheel moves along the options, a click chooses what's under it and a right click goes back or
+    /// changes the other way. The controller's buttons that stand for it.
+    pub fn mouse(&mut self, cursor: &Cursor) -> u32 {
+        let mut press = 0;
+        if cursor.wheel != 0 && ui::scroll_at(cursor.at) == Some(Hit::List) {
+            press |= if cursor.wheel > 0 { UP } else { DOWN };
+        }
+        let under = ui::hit_at(cursor.at);
+        if cursor.pressed & mouse_button::LEFT != 0 {
+            press |= match (under, &mut self.page) {
+                (Some(Hit::Press(buttons)), _) => buttons,
+                (Some(Hit::Item(n)), Page::Options) if n < self.items.len() => {
+                    self.at = n;
+                    A
+                }
+                (Some(Hit::Control(n)), Page::Controls(_, at)) => {
+                    *at = n;
+                    if n == MOUSE { RIGHT } else { A }
+                }
+                (Some(Hit::Pick(r, n)), Page::Pick(_, _, row, column)) => {
+                    (*row, *column) = (r, n);
+                    A
+                }
+                (Some(Hit::Key(r, n)), Page::Type { row, column, .. }) => {
+                    (*row, *column) = (r, n);
+                    A
+                }
+                _ => 0,
+            };
+        }
+        if cursor.pressed & mouse_button::RIGHT != 0 {
+            press |= match (under, &mut self.page) {
+                (Some(Hit::Item(n)), Page::Options)
+                    if matches!(self.items.get(n), Some(Item::Quality | Item::Recompiler | Item::UsbSensitivity | Item::UsbAcceleration | Item::UsbRaw)) =>
+                {
+                    self.at = n;
+                    LEFT
+                }
+                (Some(Hit::Control(n)), Page::Controls(_, at)) if n == MOUSE => {
+                    *at = n;
+                    LEFT
+                }
+                (Some(Hit::Control(n)), Page::Controls(_, at)) if n < INPUTS.len() => {
+                    *at = n;
+                    Y
+                }
+                _ => B,
+            };
+        }
+        press
+    }
+
+    /// Whether it's typing into the game, which takes a USB keyboard's keys as they are (`type_keys`).
+    pub fn typing(&self) -> bool {
+        matches!(self.page, Page::Type { .. })
+    }
+    /// A USB keyboard's keys, typed into the text for the game.
+    pub fn type_keys(&mut self, keys: &[Keystroke]) -> Outcome {
+        for k in keys.iter().filter(|k| k.down) {
+            if let Page::Type { text, caret, .. } = &mut self.page {
+                match ui::type_key(text, caret, k, 100) {
+                    Some(true) => return Outcome::Type(std::mem::take(text)),
+                    Some(false) if self.only_keyboard => return Outcome::Close,
+                    Some(false) => self.page = Page::Options,
+                    None => {}
+                }
+            }
+        }
+        Outcome::Stay
+    }
+
     pub fn draw(&self, c: &mut Canvas, p: &mut Pass, settings: &Settings) {
         let title = match (&self.game, &self.outer) {
             (Some(g), None) => g.1.clone(),
-            (Some(g), Some(_)) => format!("Graphics:  {}", g.1),
+            (Some(g), Some(_)) => format!("{}:  {}", self.inner, g.1),
             (None, None) => "Options".into(),
-            (None, Some(_)) => "Graphics".into(),
+            (None, Some(_)) => self.inner.into(),
         };
         let title = title.as_str();
         let center = |size| style(size).align(Align::Center);
@@ -279,8 +376,11 @@ impl Menu {
                 let y = (720.0 - h) / 2.0;
                 c.fill(p, 360.0, y, 560.0, h, PANEL);
                 c.frame(p, 360.0, y, 560.0, h, 1.0, TITLE);
+                ui::hit(360.0, y, 560.0, h, Hit::Panel);
+                ui::hit(360.0, y, 560.0, h, Hit::List);
                 c.write(p, title, center(24).bold(), 380.0, y + 18.0, 520.0, WHITE);
                 let whose = match (self.game.is_some(), self.outer.is_some()) {
+                    _ if self.inner == "Mouse settings" && self.outer.is_some() => "For a USB mouse, in every game and the menus",
                     (true, false) => "Controls and graphics here are for this game",
                     (true, true) => "Quality and AS3 engine here are for this game",
                     (false, _) => "Changes here are for every game",
@@ -290,6 +390,7 @@ impl Menu {
                     let y = y + 84.0 + n as f32 * 48.0;
                     let on = n == self.at;
                     c.fill(p, 400.0, y, 480.0, 40.0, if on { FOCUS } else { FIELD });
+                    ui::hit(400.0, y, 480.0, 40.0, Hit::Item(n));
                     let label = match item {
                         Item::Resume => "Resume".into(),
                         Item::Play => "Play".into(),
@@ -302,6 +403,10 @@ impl Menu {
                         Item::Nsfw => format!("Show NSFW games:  {}", if settings.nsfw { "Yes" } else { "No" }),
                         Item::Fps => format!("Show FPS:  {}", if settings.show_fps { "Yes" } else { "No" }),
                         Item::Swap => format!("Use swap when memory is full:  {}", if settings.swap { "Yes" } else { "No" }),
+                        Item::Mouse => "Mouse settings".into(),
+                        Item::UsbSensitivity => format!("Sensitivity:  {}", settings.usb_sensitivity),
+                        Item::UsbAcceleration => format!("Acceleration:  {}", ACCELERATIONS[(settings.usb_acceleration as usize).min(ACCELERATIONS.len() - 1)]),
+                        Item::UsbRaw => format!("Raw input:  {}", if settings.usb_raw { "Yes" } else { "No" }),
                         Item::Type => "Type with a keyboard".into(),
                         Item::Restart => "Restart game".into(),
                         Item::Remove => "Remove from the console".into(),
@@ -316,22 +421,30 @@ impl Menu {
                     Item::Recompiler if self.only_running() => Some("Only for ActionScript 3 games, from the next start"),
                     Item::Recompiler => Some("Only for ActionScript 3 games"),
                     Item::Type => Some("Press LB + RB to open while in game"),
+                    Item::UsbRaw if settings.usb_raw => Some("The mouse's own movement, no acceleration"),
+                    Item::Mouse | Item::UsbSensitivity | Item::UsbAcceleration | Item::UsbRaw => Some(mouse_note()),
                     _ => None,
                 };
                 if let Some(note) = note {
                     c.write(p, note, center(15), 380.0, y + h - 62.0, 520.0, FOCUS);
                 }
-                let hints = if matches!(self.items[self.at], Item::Quality | Item::Recompiler) { "Left / Right  Change      B  Close" } else { "A  Choose      B  Close" };
-                c.write(p, hints, center(15), 380.0, y + h - 40.0, 520.0, DIM);
+                let hints = if matches!(self.items[self.at], Item::Quality | Item::Recompiler | Item::UsbSensitivity | Item::UsbAcceleration | Item::UsbRaw) {
+                    "Left / Right  Change      B  Close"
+                } else {
+                    "A  Choose      B  Close"
+                };
+                c.hints(p, hints, center(15), 380.0, y + h - 40.0, 520.0, DIM);
             }
             Page::Controls(player, at) => {
                 ui::shade(c, p);
                 c.fill(p, 180.0, 70.0, 920.0, 580.0, PANEL);
                 c.frame(p, 180.0, 70.0, 920.0, 580.0, 1.0, TITLE);
+                ui::hit(180.0, 70.0, 920.0, 580.0, Hit::Panel);
                 c.write(p, &format!("Controls:  {}", self.game.as_ref().map_or("every game", |g| &g.1)), center(24).bold(), 200.0, 86.0, 880.0, WHITE);
                 // Whose they are, LB and RB either side.
                 for (x, label) in [(920.0, "LB"), (1042.0, "RB")] {
                     c.fill(p, x, 89.0, 30.0, 22.0, FIELD);
+                    ui::hit(x - 4.0, 85.0, 38.0, 30.0, Hit::Press(if label == "LB" { LB } else { RB }));
                     c.write(p, label, center(13).bold(), x, 92.0, 30.0, SOFT);
                 }
                 c.write(p, &format!("Player {}", *player + 1), center(22).bold(), 950.0, 85.0, 92.0, WHITE);
@@ -340,6 +453,7 @@ impl Menu {
                     let (x, y) = (204.0 + (n / ROWS) as f32 * 440.0, 132.0 + (n % ROWS) as f32 * 45.0);
                     let on = n == *at;
                     c.fill(p, x, y, 432.0, 39.0, if on { FOCUS } else { FIELD });
+                    ui::hit(x, y, 432.0, 39.0, Hit::Control(n));
                     let color = if on { EDGE } else { WHITE };
                     if n == MOUSE {
                         let speed = settings.mouse_speed(self.id(), *player);
@@ -372,22 +486,24 @@ impl Menu {
                 let back = if self.game.is_some() { "Returning to default uses the controls of every game" } else { "Games with controls of their own keep them" };
                 c.write(p, &format!("{back}.   Select always opens the menu."), center(15), 200.0, 590.0, 880.0, SOFT);
                 let hints = if *at == MOUSE { "Left / Right  Change      Y  Default      B  Back" } else { "A  Change      Y  Clear      B  Back" };
-                c.write(p, hints, center(15), 200.0, 616.0, 880.0, DIM);
+                c.hints(p, hints, center(15), 200.0, 616.0, 880.0, DIM);
             }
             Page::Pick(player, input, row, column) => {
                 ui::shade(c, p);
                 c.fill(p, 60.0, 110.0, 1160.0, 500.0, PANEL);
                 c.frame(p, 60.0, 110.0, 1160.0, 500.0, 1.0, TITLE);
+                ui::hit(60.0, 110.0, 1160.0, 500.0, Hit::Panel);
                 c.write(p, &format!("What does Player {}'s {} do?", player + 1, INPUTS[*input].name), center(24).bold(), 80.0, 126.0, 1120.0, WHITE);
                 for (r, keys) in keyboard().iter().enumerate() {
                     for (n, k) in keys.iter().enumerate() {
                         let on = (r, n) == (*row, *column);
                         let (x, y) = (80.0 + k.x * 1120.0, 178.0 + r as f32 * 54.0);
                         c.fill(p, x, y, k.w * 1120.0 - 6.0, 48.0, if on { FOCUS } else { FIELD });
+                        ui::hit(x, y, k.w * 1120.0 - 6.0, 48.0, Hit::Pick(r, n));
                         c.write(p, &k.bind.name(), center(18), x, y + 12.0, k.w * 1120.0 - 6.0, if on { EDGE } else { WHITE });
                     }
                 }
-                c.write(p, "A  Choose      B  Cancel", center(15), 80.0, 572.0, 1120.0, DIM);
+                c.hints(p, "A  Choose      B  Cancel", center(15), 80.0, 572.0, 1120.0, DIM);
             }
             Page::Type { row, column, text, caret } => ui::draw_keyboard(c, p, "Type into the game", text, *caret, *row, *column),
         }
@@ -427,4 +543,15 @@ fn keyboard() -> Vec<Vec<Cap>> {
         out
     };
     ROWS.iter().map(|r| row(r)).collect()
+}
+
+/// Whether there's a USB mouse, for the mouse's options.
+fn mouse_note() -> &'static str {
+    if !crate::host::mouse_there() {
+        "A USB mouse works only on system version 2.0.17559"
+    } else if crate::host::mouse_plugged() {
+        "A USB mouse is plugged in"
+    } else {
+        "Plug in a USB mouse; one already in needs plugging in again"
+    }
 }

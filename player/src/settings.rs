@@ -9,6 +9,9 @@ use std::collections::BTreeMap;
 /// The mouse speeds there are, and the one there is at first, at which the pointer moves as fast as ever.
 pub const MOUSE_SPEEDS: u8 = 10;
 pub const MOUSE_SPEED: u8 = 5;
+/// A USB mouse's: sensitivities from 1 to this, 5 at first; acceleration's names, Medium at first.
+pub const USB_SENSITIVITIES: u8 = 10;
+pub const ACCELERATIONS: [&str; 4] = ["Off", "Low", "Medium", "High"];
 
 const PATH: &str = "/settings.txt";
 pub const QUALITIES: [(StageQuality, &str); 3] = [(StageQuality::Low, "Low"), (StageQuality::Medium, "Medium"), (StageQuality::High, "High")];
@@ -98,10 +101,14 @@ pub struct Settings {
     /// Off until the player turns it on.
     pub nsfw: bool,
     pub show_fps: bool,
-    /// The game's memory may go to a swap file on the drive when the console runs short: off until the player turns it
-    /// on, as it may still corrupt a game's memory. Saved as `use_swap`, so the `swap=1` that 0.3.0 and 0.3.1 saved for
-    /// all is passed over.
+    /// The game's memory may go to a swap file on the drive when the console runs short: on until the player turns it
+    /// off. Saved as `swap_file`, so the `use_swap=0` that 0.4.0 saved for all, when it was off at first, is passed over.
     pub swap: bool,
+    /// A USB mouse: how fast it moves the pointer, from 1 to `USB_SENSITIVITIES`; how much faster it goes moved fast,
+    /// an index of `ACCELERATIONS`; and raw, the mouse's own movement with no acceleration.
+    pub usb_sensitivity: u8,
+    pub usb_acceleration: u8,
+    pub usb_raw: bool,
     /// The games the player marked, in the order they were.
     pub favorites: Vec<String>,
     all: Own,
@@ -109,7 +116,7 @@ pub struct Settings {
 }
 impl Settings {
     pub fn load() -> Self {
-        let mut s = Self { sort: Sort::DateAdded, descending: false, nsfw: false, show_fps: false, swap: false, favorites: Vec::new(), all: Own::default(), games: BTreeMap::new() };
+        let mut s = Self { sort: Sort::DateAdded, descending: false, nsfw: false, show_fps: false, swap: true, usb_sensitivity: 5, usb_acceleration: 2, usb_raw: false, favorites: Vec::new(), all: Own::default(), games: BTreeMap::new() };
         for line in std::fs::read_to_string(PATH).unwrap_or_default().lines() {
             let Some((name, value)) = line.split_once('=') else { continue };
             match name {
@@ -117,7 +124,10 @@ impl Settings {
                 "descending" => s.descending = value == "1",
                 "nsfw" => s.nsfw = value == "1",
                 "show_fps" => s.show_fps = value == "1",
-                "use_swap" => s.swap = value != "0",
+                "swap_file" => s.swap = value != "0",
+                "usb_mouse_sensitivity" => s.usb_sensitivity = value.parse().ok().filter(|v| (1..=USB_SENSITIVITIES).contains(v)).unwrap_or(5),
+                "usb_mouse_acceleration" => s.usb_acceleration = value.parse().ok().filter(|&v: &u8| (v as usize) < ACCELERATIONS.len()).unwrap_or(2),
+                "usb_mouse_raw" => s.usb_raw = value == "1",
                 "favorite" if valid_id(value) && !s.favorites.iter().any(|f| f == value) => s.favorites.push(value.to_string()),
                 _ => {
                     if let Some(name) = name.strip_prefix("all.") {
@@ -134,12 +144,15 @@ impl Settings {
     }
     pub fn save(&self) {
         let mut text = format!(
-            "sort={}\ndescending={}\nnsfw={}\nshow_fps={}\nuse_swap={}\n",
+            "sort={}\ndescending={}\nnsfw={}\nshow_fps={}\nswap_file={}\nusb_mouse_sensitivity={}\nusb_mouse_acceleration={}\nusb_mouse_raw={}\n",
             self.sort.label(),
             self.descending as u32,
             self.nsfw as u32,
             self.show_fps as u32,
-            self.swap as u32
+            self.swap as u32,
+            self.usb_sensitivity,
+            self.usb_acceleration,
+            self.usb_raw as u32
         );
         for id in &self.favorites {
             text += &format!("favorite={id}\n");

@@ -164,3 +164,6 @@ void platform_swap_banner(const uint8_t *rgba, uint32_t w, uint32_t h, uint32_t 
 	(void)rgba, (void)w, (void)h, (void)x, (void)y;
 }
 bool platform_swap_overlay(uint32_t state, uint8_t *to) { (void)state, (void)to; return false; }
+bool platform_key(uint32_t key[3]) { (void)key; return false; }
+bool platform_mouse_open(void) { return false; }
+bool platform_mouse(int32_t state[5]) { memset(state, 0, 5 * sizeof *state); return false; }
