@@ -11,6 +11,8 @@ pub const MOUSE_SPEEDS: u8 = 10;
 pub const MOUSE_SPEED: u8 = 5;
 /// A USB mouse's: sensitivities from 1 to this, 5 at first; acceleration's names, Medium at first.
 pub const USB_SENSITIVITIES: u8 = 10;
+/// A USB mouse's sensitivity at first, and after Y on it in the mouse settings.
+pub const USB_SENSITIVITY: u8 = 5;
 pub const ACCELERATIONS: [&str; 4] = ["Off", "Low", "Medium", "High"];
 
 const PATH: &str = "/settings.txt";
@@ -24,6 +26,10 @@ struct Own {
     binds: [[Option<Bind>; INPUTS.len()]; PLAYERS],
     /// How fast each player's sticks move the pointer, from 1 to `MOUSE_SPEEDS`.
     mouse: [Option<u8>; PLAYERS],
+    /// A USB mouse's, a game's only (every game's are `Settings`'s own): sensitivity, acceleration and raw input.
+    usb_sensitivity: Option<u8>,
+    usb_acceleration: Option<u8>,
+    usb_raw: Option<bool>,
     /// When it was last played, in seconds since 1970, and for how long in all, in seconds: a game's only.
     played: Option<u64>,
     playtime: Option<u64>,
@@ -40,6 +46,18 @@ impl Own {
         }
         if name == "played" {
             self.played = value.parse().ok();
+            return;
+        }
+        if name == "usb_mouse_sensitivity" {
+            self.usb_sensitivity = value.parse().ok().filter(|v| (1..=USB_SENSITIVITIES).contains(v));
+            return;
+        }
+        if name == "usb_mouse_acceleration" {
+            self.usb_acceleration = value.parse().ok().filter(|&v: &u8| (v as usize) < ACCELERATIONS.len());
+            return;
+        }
+        if name == "usb_mouse_raw" {
+            self.usb_raw = Some(value == "1");
             return;
         }
         if name == "playtime" {
@@ -72,6 +90,15 @@ impl Own {
         if let Some(at) = self.played {
             *text += &format!("{whose}.played={at}\n");
         }
+        if let Some(v) = self.usb_sensitivity {
+            *text += &format!("{whose}.usb_mouse_sensitivity={v}\n");
+        }
+        if let Some(v) = self.usb_acceleration {
+            *text += &format!("{whose}.usb_mouse_acceleration={v}\n");
+        }
+        if let Some(on) = self.usb_raw {
+            *text += &format!("{whose}.usb_mouse_raw={}\n", on as u32);
+        }
         if let Some(time) = self.playtime {
             *text += &format!("{whose}.playtime={time}\n");
         }
@@ -88,7 +115,8 @@ impl Own {
         }
     }
     fn empty(&self) -> bool {
-        self.quality.is_none() && self.recompiler.is_none() && self.played.is_none() && self.playtime.is_none() && self.binds.iter().flatten().all(Option::is_none) && self.mouse.iter().all(Option::is_none)
+        self.quality.is_none() && self.recompiler.is_none() && self.played.is_none()
+            && self.usb_sensitivity.is_none() && self.usb_acceleration.is_none() && self.usb_raw.is_none() && self.playtime.is_none() && self.binds.iter().flatten().all(Option::is_none) && self.mouse.iter().all(Option::is_none)
     }
 }
 pub fn quality_name(q: StageQuality) -> &'static str {
@@ -104,11 +132,12 @@ pub struct Settings {
     /// The game's memory may go to a swap file on the drive when the console runs short: on until the player turns it
     /// off. Saved as `swap_file`, so the `use_swap=0` that 0.4.0 saved for all, when it was off at first, is passed over.
     pub swap: bool,
-    /// A USB mouse: how fast it moves the pointer, from 1 to `USB_SENSITIVITIES`; how much faster it goes moved fast,
-    /// an index of `ACCELERATIONS`; and raw, the mouse's own movement with no acceleration.
-    pub usb_sensitivity: u8,
-    pub usb_acceleration: u8,
-    pub usb_raw: bool,
+    /// A USB mouse in every game and the menus: how fast it moves the pointer, from 1 to `USB_SENSITIVITIES`; how much
+    /// faster it goes moved fast, an index of `ACCELERATIONS`; and raw, the mouse's own movement with no acceleration.
+    /// A game's own, set from its menus, are in `games` (`usb_sensitivity` and the others).
+    usb_sensitivity: u8,
+    usb_acceleration: u8,
+    usb_raw: bool,
     /// The games the player marked, in the order they were.
     pub favorites: Vec<String>,
     all: Own,
@@ -116,7 +145,7 @@ pub struct Settings {
 }
 impl Settings {
     pub fn load() -> Self {
-        let mut s = Self { sort: Sort::DateAdded, descending: false, nsfw: false, show_fps: false, swap: true, usb_sensitivity: 5, usb_acceleration: 2, usb_raw: false, favorites: Vec::new(), all: Own::default(), games: BTreeMap::new() };
+        let mut s = Self { sort: Sort::DateAdded, descending: false, nsfw: false, show_fps: false, swap: true, usb_sensitivity: USB_SENSITIVITY, usb_acceleration: 2, usb_raw: false, favorites: Vec::new(), all: Own::default(), games: BTreeMap::new() };
         for line in std::fs::read_to_string(PATH).unwrap_or_default().lines() {
             let Some((name, value)) = line.split_once('=') else { continue };
             match name {
@@ -125,7 +154,7 @@ impl Settings {
                 "nsfw" => s.nsfw = value == "1",
                 "show_fps" => s.show_fps = value == "1",
                 "swap_file" => s.swap = value != "0",
-                "usb_mouse_sensitivity" => s.usb_sensitivity = value.parse().ok().filter(|v| (1..=USB_SENSITIVITIES).contains(v)).unwrap_or(5),
+                "usb_mouse_sensitivity" => s.usb_sensitivity = value.parse().ok().filter(|v| (1..=USB_SENSITIVITIES).contains(v)).unwrap_or(USB_SENSITIVITY),
                 "usb_mouse_acceleration" => s.usb_acceleration = value.parse().ok().filter(|&v: &u8| (v as usize) < ACCELERATIONS.len()).unwrap_or(2),
                 "usb_mouse_raw" => s.usb_raw = value == "1",
                 "favorite" if valid_id(value) && !s.favorites.iter().any(|f| f == value) => s.favorites.push(value.to_string()),
@@ -211,6 +240,53 @@ impl Settings {
     pub fn set_mouse_speed(&mut self, game: Option<&str>, player: usize, speed: u8) {
         let usual = if game.is_some() { self.mouse_speed(None, player) } else { MOUSE_SPEED };
         self.change(game, |own| own.mouse[player] = (speed != usual).then_some(speed));
+    }
+    /// A USB mouse's sensitivity in a game, or with None in every game and the menus.
+    pub fn usb_sensitivity(&self, game: Option<&str>) -> u8 {
+        game.and_then(|id| self.games.get(id)?.usb_sensitivity).unwrap_or(self.usb_sensitivity)
+    }
+    pub fn set_usb_sensitivity(&mut self, game: Option<&str>, v: u8) {
+        match game {
+            None => {
+                self.usb_sensitivity = v;
+                self.save();
+            }
+            Some(_) => {
+                let usual = self.usb_sensitivity;
+                self.change(game, |own| own.usb_sensitivity = (v != usual).then_some(v));
+            }
+        }
+    }
+    /// The acceleration, an index of `ACCELERATIONS`.
+    pub fn usb_acceleration(&self, game: Option<&str>) -> u8 {
+        game.and_then(|id| self.games.get(id)?.usb_acceleration).unwrap_or(self.usb_acceleration)
+    }
+    pub fn set_usb_acceleration(&mut self, game: Option<&str>, v: u8) {
+        match game {
+            None => {
+                self.usb_acceleration = v;
+                self.save();
+            }
+            Some(_) => {
+                let usual = self.usb_acceleration;
+                self.change(game, |own| own.usb_acceleration = (v != usual).then_some(v));
+            }
+        }
+    }
+    pub fn usb_raw(&self, game: Option<&str>) -> bool {
+        game.and_then(|id| self.games.get(id)?.usb_raw).unwrap_or(self.usb_raw)
+    }
+    pub fn set_usb_raw(&mut self, game: Option<&str>, on: bool) {
+        match game {
+            None => {
+                self.usb_raw = on;
+                self.save();
+            }
+            Some(_) => {
+                let usual = self.usb_raw;
+                self.change(game, |own| own.usb_raw = (on != usual).then_some(on));
+            }
+        }
     }
     /// The quality the player chose for this one game, which holds even if the game sets another.
     pub fn own_quality(&self, game: &str) -> Option<StageQuality> {

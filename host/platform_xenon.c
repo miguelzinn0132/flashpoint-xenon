@@ -52,23 +52,49 @@ static void read_script(void) {
 }
 
 // A line takes the disk some 20 ms, which the game would stand still for, so a thread of its own writes them.
+// A profile's reports come some 250 lines at once; with room for only 64, the game waited on the rest, and that
+// waiting was most of what the profile saw.
+#ifdef PROFILE
+#define LATER_LINES 1024
+#else
+#define LATER_LINES 64
+#endif
 static struct {
 	pthread_mutex_t lock;
 	pthread_cond_t more;
-	char lines[64][512];
+	char lines[LATER_LINES][512];
 	unsigned first, count;
 	bool started;
 } later = {.lock = PTHREAD_MUTEX_INITIALIZER, .more = PTHREAD_COND_INITIALIZER};
 
+static bool fault_handed_over(void);
+static void write_fault_report(void);
 static void *write_lines(void *unused) {
 	(void)unused;
 	static char line[512];
 	platform_thread_started(1);
 	pthread_mutex_lock(&later.lock);
 	for (;;) {
-		while (!later.count) pthread_cond_wait(&later.more, &later.lock);
+		// It looks every 100 ms for a fault to write up (fault_report): the faulting thread can't wake it.
+		while (!later.count || fault_handed_over()) {
+			if (fault_handed_over()) {
+				pthread_mutex_unlock(&later.lock);
+				write_fault_report();
+				// The game's exit, as from its menu, which gets to the dashboard: presenting, the display and the GPU
+				// given back to XAM, then the title ended. The kernel's end of the title from the fault handler, with
+				// them still the title's, left a black screen (xsdk-edge's src/mouse.c). _exit, not exit: atexit's
+				// routines and stdio's flush may wait on a lock the faulting thread holds. Not platform_exit either,
+				// whose wait for the GPU may wait on a frame the faulting thread was making; _exit's waits time out.
+				_exit(3);
+			}
+			struct timespec until;
+			clock_gettime(CLOCK_REALTIME, &until);
+			until.tv_nsec += 100 * 1000 * 1000;
+			if (until.tv_nsec >= 1000000000) until.tv_sec++, until.tv_nsec -= 1000000000;
+			pthread_cond_timedwait(&later.more, &later.lock, &until);
+		}
 		memcpy(line, later.lines[later.first], sizeof line);
-		later.first = (later.first + 1) % 64, later.count--;
+		later.first = (later.first + 1) % LATER_LINES, later.count--;
 		pthread_mutex_unlock(&later.lock);
 		xsdk_log_write("%s", line);
 		pthread_mutex_lock(&later.lock);
@@ -78,19 +104,26 @@ static void *write_lines(void *unused) {
 // False before the thread is there, or if it has fallen far behind.
 static bool write_later(const char *line) {
 	pthread_mutex_lock(&later.lock);
-	bool room = later.started && later.count < 64;
+	bool room = later.started && later.count < LATER_LINES;
 	if (room) {
-		strcpy(later.lines[(later.first + later.count++) % 64], line);
+		strcpy(later.lines[(later.first + later.count++) % LATER_LINES], line);
 		pthread_cond_signal(&later.more);
 	}
 	pthread_mutex_unlock(&later.lock);
 	return room;
 }
 // What's left is written here, as the title is ending, and so is all that follows.
+// The lines kept for the writer, written now if no other thread is writing them: from a fault handler, which may have
+// stopped a thread holding the lock.
+static void write_now_if_free(void) {
+	if (pthread_mutex_trylock(&later.lock)) return;
+	for (; later.count; later.count--, later.first = (later.first + 1) % LATER_LINES) xsdk_log_write("%s", later.lines[later.first]);
+	pthread_mutex_unlock(&later.lock);
+}
 static void write_now(void) {
 	pthread_mutex_lock(&later.lock);
 	later.started = false;
-	for (; later.count; later.count--, later.first = (later.first + 1) % 64) xsdk_log_write("%s", later.lines[later.first]);
+	for (; later.count; later.count--, later.first = (later.first + 1) % LATER_LINES) xsdk_log_write("%s", later.lines[later.first]);
 	pthread_mutex_unlock(&later.lock);
 }
 
@@ -481,7 +514,8 @@ bool platform_wants_frame(unsigned frame) {
 	if (frame != UINT32_MAX && frame % 600 == 0) log_memory("memory");
 #if SWAP
 	// Short of memory, a few pages a frame are watched, for the swap to know which the game doesn't use.
-	if (frame != UINT32_MAX && frame % 4 == 0 && platform_free_mb(0) < 2 * LEFT_MB + 16) xsdk_swap_watch(64);
+	// Not with the swap off: nothing is to go to the file then, and the game's pages are left as they are.
+	if (swap_on && frame != UINT32_MAX && frame % 4 == 0 && platform_free_mb(0) < 2 * LEFT_MB + 16) xsdk_swap_watch(64);
 	// Textures and the kernel take what the game's memory leaves free; at none the console crawled, each page coming
 	// back sending another out first. So the swap keeps LEFT_MB free whatever took it.
 	if (frame != UINT32_MAX) {
@@ -499,8 +533,49 @@ void platform_frame(unsigned frame, const uint8_t *p, uint32_t w, uint32_t h) {
 
 // The sticks and buttons as SDL numbers them.
 // A USB mouse, through xsdk's hooks on the kernel's HID driver (include/xsdk/mouse.h): only on kernel 17559.
+// A fault in the program (a bad access, a bad instruction), which the mouse's handler ends the game for: in the log and
+// a crash report, as a failure is, with where it was (addresses in the .xex's ELF, build/xenon/flashpoint-xenon).
+// The log's writer thread writes them and then ends the game (write_lines), as the thread it faulted on may hold any
+// lock, and a thread more for it put Flashpoint past the console's threads: the game's then failed to start theirs
+// thousands of times (a run on 2026-12-29). The faulting thread only hands the fault over; the mouse's handler ends the
+// title itself if the game hasn't in 10 s.
+static XsdkFault fault_seen;
+static volatile int fault_state; // 0 none, 1 handed over, 2 written
+static void write_fault(const XsdkFault *f) {
+	char line[512];
+	int n;
+	if (f->code == 0xC0000005)
+		n = snprintf(line, sizeof line, "a bad memory access, %s %08X, at %08X (LR %08X)", f->write ? "writing" : "reading",
+			(unsigned)f->address, (unsigned)f->pc, (unsigned)f->lr);
+	else
+		n = snprintf(line, sizeof line, "a fault %08X at %08X (LR %08X)", (unsigned)f->code, (unsigned)f->pc, (unsigned)f->lr);
+	for (int c = 0; c < 12 && f->callers[c] && n > 0 && n < (int)sizeof line - 12; c++)
+		n += snprintf(line + n, sizeof line - (size_t)n, "%s%08X", c ? " " : "; called from ", (unsigned)f->callers[c]);
+	write_now_if_free();
+	xsdk_log_write("FAILED: %s", line);
+	MM_QUERY_STATISTICS_RESULT s = {.size = sizeof s};
+	if (NT_SUCCESS(MmQueryStatistics(&s)))
+		xsdk_log_write("then: %u MB free of %u", (unsigned)(s.title.available_pages >> 8), (unsigned)(s.total_physical_pages >> 8));
+	crash_write(line);
+	xsdk_log_flush();
+}
+static bool fault_handed_over(void) {
+	return __atomic_load_n(&fault_state, __ATOMIC_ACQUIRE) == 1;
+}
+static void write_fault_report(void) {
+	write_fault(&fault_seen);
+	__atomic_store_n(&fault_state, 2, __ATOMIC_RELEASE);
+}
+static bool fault_report(const XsdkFault *f) {
+	if (!crash_claim()) return false;
+	fault_seen = *f;
+	__atomic_store_n(&fault_state, 1, __ATOMIC_RELEASE);
+	return true;
+}
 bool platform_mouse_open(void) {
-	return xsdk_mouse_open();
+	if (!xsdk_mouse_open()) return false;
+	if (later.started) xsdk_mouse_on_fault(fault_report);
+	return true;
 }
 bool platform_mouse(int32_t state[5]) {
 	XsdkMouseState s;
@@ -531,18 +606,28 @@ bool platform_pad(unsigned index, int32_t state[7]) {
 		if (index == 0 && frames >= said) said = frames + 100, host_log("pad at frame %u: %d %d %d %d %x", frames, (int)state[0], (int)state[1], (int)state[2], (int)state[3], (unsigned)state[6]);
 		return index == 0;
 	}
-	// Asking after an empty port is slow, so it's asked once a second.
-	static uint64_t next[4];
+	// Asking after an empty port is slow, so it's asked once a second. A controller that's there is asked at most
+	// every 8 ms: the game's loop comes by every 2 ms while it waits to draw, and asking each time was 7% of
+	// Superfighters' time; 8 ms is shorter than any press.
+	static uint64_t next[4], asked[4];
+	static int32_t kept[4][7];
 	struct timespec t;
 	clock_gettime(CLOCK_MONOTONIC, &t);
-	uint64_t now = (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000;
+	uint64_t now_us = (uint64_t)t.tv_sec * 1000000 + (uint64_t)t.tv_nsec / 1000;
+	uint64_t now = now_us / 1000;
 	if (index > 3 || now < next[index]) return false;
+	if (asked[index] && now_us - asked[index] < 8000) {
+		memcpy(state, kept[index], sizeof kept[index]);
+		return true;
+	}
 	INPUT_STATE in;
 	if (XamInputGetState(index, 1, &in)) {
 		next[index] = now + 1000;
+		asked[index] = 0;
 		return false;
 	}
 	next[index] = 0;
+	asked[index] = now_us;
 	static const uint16_t buttons[15] = {INPUT_GAMEPAD_A, INPUT_GAMEPAD_B, INPUT_GAMEPAD_X, INPUT_GAMEPAD_Y, INPUT_GAMEPAD_BACK,
 		INPUT_GAMEPAD_GUIDE, INPUT_GAMEPAD_START, INPUT_GAMEPAD_LEFT_THUMB, INPUT_GAMEPAD_RIGHT_THUMB, INPUT_GAMEPAD_LEFT_SHOULDER,
 		INPUT_GAMEPAD_RIGHT_SHOULDER, INPUT_GAMEPAD_DPAD_UP, INPUT_GAMEPAD_DPAD_DOWN, INPUT_GAMEPAD_DPAD_LEFT, INPUT_GAMEPAD_DPAD_RIGHT};
@@ -556,6 +641,7 @@ bool platform_pad(unsigned index, int32_t state[7]) {
 	state[6] = 0;
 	for (int i = 0; i < 15; i++)
 		if (g->buttons & buttons[i]) state[6] |= 1 << i;
+	memcpy(kept[index], state, sizeof kept[index]);
 	return true;
 }
 

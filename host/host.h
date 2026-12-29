@@ -42,6 +42,8 @@ void crash_write(const char *reason);
 void crash_swap_line(const char *line);
 // Whether this is the program's first failure, for host_fail; other threads failing after it never come back.
 bool crash_first(void);
+// Whether this is the first failure, without waiting: for a fault handler, which mustn't stop.
+bool crash_claim(void);
 
 // wasm.c: runs the game to its end.
 void wasm_run(uint32_t memory_mb);

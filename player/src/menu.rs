@@ -5,7 +5,7 @@ use crate::host::{Keystroke, button::*};
 use crate::keys::{Bind, ENTER, ESCAPE, INPUTS, Key, PLAYERS, STICK_BINDS};
 use crate::cursor::Cursor;
 use crate::host::mouse_button;
-use crate::settings::{ACCELERATIONS, MOUSE_SPEEDS, QUALITIES, Settings, USB_SENSITIVITIES, quality_name};
+use crate::settings::{ACCELERATIONS, MOUSE_SPEEDS, QUALITIES, Settings, USB_SENSITIVITIES, USB_SENSITIVITY, quality_name};
 use crate::text::{Align, style};
 use crate::ui::{self, Canvas, DIM, EDGE, FIELD, FOCUS, Hit, PANEL, SOFT, TITLE, WHITE};
 
@@ -138,18 +138,23 @@ impl Menu {
                     settings.set_quality(id, QUALITIES[(n + step) % QUALITIES.len()].0);
                 } else if item == Item::Recompiler && pressed & (LEFT | RIGHT | A) != 0 {
                     settings.set_recompiler(id, !settings.recompiler(id));
-                } else if item == Item::UsbSensitivity && pressed & (LEFT | RIGHT | A) != 0 {
-                    let now = settings.usb_sensitivity;
-                    settings.usb_sensitivity = if pressed & LEFT != 0 { now.saturating_sub(1).max(1) } else { (now + 1).min(USB_SENSITIVITIES) };
-                    settings.save();
+                } else if item == Item::UsbSensitivity && pressed & (LEFT | RIGHT | Y) != 0 {
+                    let now = settings.usb_sensitivity(id);
+                    let usual = if id.is_some() { settings.usb_sensitivity(None) } else { USB_SENSITIVITY };
+                    let v = if pressed & Y != 0 {
+                        usual
+                    } else if pressed & LEFT != 0 {
+                        now.saturating_sub(1).max(1)
+                    } else {
+                        (now + 1).min(USB_SENSITIVITIES)
+                    };
+                    settings.set_usb_sensitivity(id, v);
                 } else if item == Item::UsbAcceleration && pressed & (LEFT | RIGHT | A) != 0 {
                     let count = ACCELERATIONS.len() as u8;
                     let step = if pressed & LEFT != 0 { count - 1 } else { 1 };
-                    settings.usb_acceleration = (settings.usb_acceleration + step) % count;
-                    settings.save();
+                    settings.set_usb_acceleration(id, (settings.usb_acceleration(id) + step) % count);
                 } else if item == Item::UsbRaw && pressed & (LEFT | RIGHT | A) != 0 {
-                    settings.usb_raw = !settings.usb_raw;
-                    settings.save();
+                    settings.set_usb_raw(id, !settings.usb_raw(id));
                 } else if pressed & A != 0 {
                     match item {
                         Item::Resume | Item::Back => return Outcome::Close,
@@ -380,8 +385,9 @@ impl Menu {
                 ui::hit(360.0, y, 560.0, h, Hit::List);
                 c.write(p, title, center(24).bold(), 380.0, y + 18.0, 520.0, WHITE);
                 let whose = match (self.game.is_some(), self.outer.is_some()) {
-                    _ if self.inner == "Mouse settings" && self.outer.is_some() => "For a USB mouse, in every game and the menus",
-                    (true, false) => "Controls and graphics here are for this game",
+                    (true, true) if self.inner == "Mouse settings" => "For a USB mouse, in this game",
+                    (false, true) if self.inner == "Mouse settings" => "For a USB mouse, in every game and the menus",
+                    (true, false) => "Controls, graphics and mouse here are for this game",
                     (true, true) => "Quality and AS3 engine here are for this game",
                     (false, _) => "Changes here are for every game",
                 };
@@ -391,6 +397,24 @@ impl Menu {
                     let on = n == self.at;
                     c.fill(p, 400.0, y, 480.0, 40.0, if on { FOCUS } else { FIELD });
                     ui::hit(400.0, y, 480.0, 40.0, Hit::Item(n));
+                    if *item == Item::UsbSensitivity {
+                        // A bar of steps, as the controls' mouse speed has.
+                        let speed = settings.usb_sensitivity(self.id());
+                        let changed = speed != if self.game.is_some() { settings.usb_sensitivity(None) } else { USB_SENSITIVITY };
+                        c.write(p, "Sensitivity", style(20), 414.0, y + 7.0, 170.0, if on { EDGE } else { WHITE });
+                        for step in 0..USB_SENSITIVITIES {
+                            let shade = match (on, step < speed) {
+                                (true, true) => EDGE,
+                                (true, false) => SOFT,
+                                (false, true) => if changed { FOCUS } else { SOFT },
+                                (false, false) => PANEL,
+                            };
+                            c.fill(p, 600.0 + f32::from(step) * 20.0, y + 12.0, 16.0, 15.0, shade);
+                        }
+                        let number = if on { EDGE } else if changed { FOCUS } else { SOFT };
+                        c.write(p, &speed.to_string(), style(20).bold().align(Align::Right), 816.0, y + 7.0, 50.0, number);
+                        continue;
+                    }
                     let label = match item {
                         Item::Resume => "Resume".into(),
                         Item::Play => "Play".into(),
@@ -404,9 +428,9 @@ impl Menu {
                         Item::Fps => format!("Show FPS:  {}", if settings.show_fps { "Yes" } else { "No" }),
                         Item::Swap => format!("Use swap when memory is full:  {}", if settings.swap { "Yes" } else { "No" }),
                         Item::Mouse => "Mouse settings".into(),
-                        Item::UsbSensitivity => format!("Sensitivity:  {}", settings.usb_sensitivity),
-                        Item::UsbAcceleration => format!("Acceleration:  {}", ACCELERATIONS[(settings.usb_acceleration as usize).min(ACCELERATIONS.len() - 1)]),
-                        Item::UsbRaw => format!("Raw input:  {}", if settings.usb_raw { "Yes" } else { "No" }),
+                        Item::UsbSensitivity => format!("Sensitivity:  {}", settings.usb_sensitivity(self.id())),
+                        Item::UsbAcceleration => format!("Acceleration:  {}", ACCELERATIONS[(settings.usb_acceleration(self.id()) as usize).min(ACCELERATIONS.len() - 1)]),
+                        Item::UsbRaw => format!("Raw input:  {}", if settings.usb_raw(self.id()) { "Yes" } else { "No" }),
                         Item::Type => "Type with a keyboard".into(),
                         Item::Restart => "Restart game".into(),
                         Item::Remove => "Remove from the console".into(),
@@ -421,14 +445,16 @@ impl Menu {
                     Item::Recompiler if self.only_running() => Some("Only for ActionScript 3 games, from the next start"),
                     Item::Recompiler => Some("Only for ActionScript 3 games"),
                     Item::Type => Some("Press LB + RB to open while in game"),
-                    Item::UsbRaw if settings.usb_raw => Some("The mouse's own movement, no acceleration"),
+                    Item::UsbRaw if settings.usb_raw(self.id()) => Some("The mouse's own movement, no acceleration"),
                     Item::Mouse | Item::UsbSensitivity | Item::UsbAcceleration | Item::UsbRaw => Some(mouse_note()),
                     _ => None,
                 };
                 if let Some(note) = note {
                     c.write(p, note, center(15), 380.0, y + h - 62.0, 520.0, FOCUS);
                 }
-                let hints = if matches!(self.items[self.at], Item::Quality | Item::Recompiler | Item::UsbSensitivity | Item::UsbAcceleration | Item::UsbRaw) {
+                let hints = if self.items[self.at] == Item::UsbSensitivity {
+                    "Left / Right  Change      Y  Default      B  Close"
+                } else if matches!(self.items[self.at], Item::Quality | Item::Recompiler | Item::UsbAcceleration | Item::UsbRaw) {
                     "Left / Right  Change      B  Close"
                 } else {
                     "A  Choose      B  Close"

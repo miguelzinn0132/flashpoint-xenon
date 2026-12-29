@@ -1,7 +1,9 @@
 // The recompiler's imports, and what its ops do, written plainly: the PC build runs this, and check_jit holds the
 // console's generated code to it.
 #include <stdlib.h>
+#include <time.h>
 
+#include "host.h"
 #include "jit.h"
 #ifdef JIT_SIMULATED
 #include "jit_simulated.h"
@@ -571,9 +573,28 @@ static uint32_t *words(uint32_t p, uint32_t count) {
 	if (w) for (uint32_t n = 0; n < count; n++) w[n] = rd32(p + 4 * n);
 	return w;
 }
+static uint64_t jit_now_us(void) {
+	struct timespec t;
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return (uint64_t)t.tv_sec * 1000000 + (uint64_t)t.tv_nsec / 1000;
+}
+// What compiling took, logged once 10 s have gone with some: Superfighters ran at 6 to 15 fps while the recompiler took
+// on a hundred methods (2026-12-29), and whether the time went there wasn't known.
+static struct { uint64_t since, us; uint32_t methods; } compiling;
+static void jit_compile_timed(uint64_t began) {
+	const uint64_t now = jit_now_us();
+	if (!compiling.since) compiling.since = began;
+	compiling.us += now - began, compiling.methods++;
+	if (now - compiling.since >= 10000000) {
+		host_log("recompiler: %u methods compiled in %u ms of the last %u s", (unsigned)compiling.methods,
+			(unsigned)(compiling.us / 1000), (unsigned)((now - compiling.since) / 1000000));
+		compiling.since = 0, compiling.us = 0, compiling.methods = 0;
+	}
+}
 // `asked` is the address of a JitCode's fields but for the pointers being the game's.
 U32 import_jit_compile(wasmModuleInstance *i, U32 asked, U32 entries_at) {
 	(void)i;
+	const uint64_t began = jit_now_us();
 	const uint32_t count = rd32(asked + 16), frames = rd32(asked + 24);
 	JitCode code = {.count = count, .frame_count = frames, .cells = rd32(asked + 28), .receiver = rd32(asked + 32)};
 	uint32_t *ops = words(rd32(asked), count * 4), *starts = words(rd32(asked + 4), count), *resume = words(rd32(asked + 8), count),
@@ -600,6 +621,7 @@ U32 import_jit_compile(wasmModuleInstance *i, U32 asked, U32 entries_at) {
 #endif
 	if (done) for (uint32_t n = 0; n < count; n++) wr32(entries_at + 4 * n, entries[n]);
 	free(ops), free(starts), free(resume), free(height), free(inner), free(entries);
+	jit_compile_timed(began);
 	return done;
 }
 // What the interpreter is to do in the high half, and the stack's height, locals included, in the low one.

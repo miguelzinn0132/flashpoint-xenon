@@ -38,13 +38,14 @@ impl Default for Cursor {
 }
 impl Cursor {
     /// The mouse since the last frame.
-    pub fn read(&mut self, settings: &Settings) -> Mouse {
+    /// `game` is the one being played, whose own mouse settings it takes, or None in the menus.
+    pub fn read(&mut self, settings: &Settings, game: Option<&str>) -> Mouse {
         let m = host::read_mouse();
         let dt = self.last.elapsed().as_secs_f32().clamp(0.001, 0.1);
         self.last = Instant::now();
         let plugged_now = m.plugged && !self.plugged;
         self.plugged = m.plugged;
-        let (dx, dy) = motion(m.dx, m.dy, dt, settings);
+        let (dx, dy) = motion(m.dx, m.dy, dt, settings, game);
         let (x, y) = (self.rest.0 + dx, self.rest.1 + dy);
         let to = ((self.at.0 + x).clamp(0.0, WIDTH - 1.0), (self.at.1 + y).clamp(0.0, HEIGHT - 1.0));
         self.moved = m.dx != 0 || m.dy != 0;
@@ -72,16 +73,16 @@ impl Cursor {
 }
 
 /// The pointer's movement in pixels for the mouse's counts over `dt` seconds.
-pub fn motion(dx: i32, dy: i32, dt: f32, settings: &Settings) -> (f32, f32) {
+pub fn motion(dx: i32, dy: i32, dt: f32, settings: &Settings, game: Option<&str>) -> (f32, f32) {
     if dx == 0 && dy == 0 {
         return (0.0, 0.0);
     }
-    let sensitivity = SENSITIVITY[(settings.usb_sensitivity.clamp(1, 10) - 1) as usize];
+    let sensitivity = SENSITIVITY[(settings.usb_sensitivity(game).clamp(1, 10) - 1) as usize];
     let (dx, dy) = (dx as f32, dy as f32);
-    let gain = if settings.usb_raw {
+    let gain = if settings.usb_raw(game) {
         1.0
     } else {
-        let k = ACCELERATION[(settings.usb_acceleration as usize).min(ACCELERATION.len() - 1)];
+        let k = ACCELERATION[(settings.usb_acceleration(game) as usize).min(ACCELERATION.len() - 1)];
         let speed = dx.hypot(dy) / (dt * 1000.0);
         let t = ((speed - SLOW) / (FAST - SLOW)).clamp(0.0, 1.0);
         let t = t * t * (3.0 - 2.0 * t);

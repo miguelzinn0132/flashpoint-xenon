@@ -18399,7 +18399,7 @@ index 00000000..f905fada
 +    }
 +}
 diff --git a/core/src/display_object.rs b/core/src/display_object.rs
-index f02f5332..ae4c92f0 100644
+index f02f5332..21621adf 100644
 --- a/core/src/display_object.rs
 +++ b/core/src/display_object.rs
 @@ -8,7 +8,7 @@ use crate::avm2::{
@@ -18411,12 +18411,87 @@ index f02f5332..ae4c92f0 100644
  use crate::tag_utils::SwfMovie;
  use crate::types::{Degrees, Percent};
  use crate::vminterface::Instantiator;
-@@ -684,7 +684,16 @@ impl<'gc> DisplayObjectBase<'gc> {
+@@ -318,6 +318,10 @@ pub struct DisplayObjectBase<'gc> {
+ 
+     /// Rectangle used for 9-slice scaling (`DisplayObject.scale9grid`).
+     scaling_grid: Cell<Rectangle<Twips>>,
++
++    /// `local_to_global_matrix_without_own_scroll_rect` as last worked out, which holds while
++    /// `transform_changes()` is still the number beside it.
++    world: Cell<(u64, Matrix)>,
+ }
+ 
+ #[derive(Clone)]
+@@ -363,6 +367,7 @@ impl Default for DisplayObjectBase<'_> {
+             scroll_rect: Cell::new(None),
+             next_scroll_rect: Default::default(),
+             scaling_grid: Default::default(),
++            world: Cell::new((0, Matrix::IDENTITY)),
+         }
+     }
+ }
+@@ -418,7 +423,9 @@ impl<'gc> DisplayObjectBase<'gc> {
+     }
+ 
+     pub fn set_matrix(&self, matrix: Matrix) {
+-        self.matrix.set(matrix);
++        if self.matrix.replace(matrix) != matrix {
++            transform_changed();
++        }
+         self.set_scale_rotation_cached(false);
+     }
+ 
+@@ -450,7 +457,9 @@ impl<'gc> DisplayObjectBase<'gc> {
+         let mut matrix = self.matrix.get();
+         let changed = matrix.tx != x;
+         matrix.tx = x;
+-        self.matrix.set(matrix);
++        if self.matrix.replace(matrix) != matrix {
++            transform_changed();
++        }
+         self.set_transformed_by_script(true);
+         changed
+     }
+@@ -463,7 +472,9 @@ impl<'gc> DisplayObjectBase<'gc> {
+         let mut matrix = self.matrix.get();
+         let changed = matrix.ty != y;
+         matrix.ty = y;
+-        self.matrix.set(matrix);
++        if self.matrix.replace(matrix) != matrix {
++            transform_changed();
++        }
+         self.set_transformed_by_script(true);
+         changed
+     }
+@@ -551,7 +562,9 @@ impl<'gc> DisplayObjectBase<'gc> {
+         matrix.b = (scale_x * sin_x) as f32;
+         matrix.c = (scale_y * -sin_y) as f32;
+         matrix.d = (scale_y * cos_y) as f32;
+-        self.matrix.set(matrix);
++        if self.matrix.replace(matrix) != matrix {
++            transform_changed();
++        }
+ 
+         changed
+     }
+@@ -629,7 +642,9 @@ impl<'gc> DisplayObjectBase<'gc> {
+         // Negate in 16.16 so -32768 stays -32768, as in FP.
+         matrix.c = fixed16_mul_round(sin_y, scale_y).wrapping_neg().to_f32();
+         matrix.d = fixed16_mul_round(cos_y, scale_y).to_f32();
+-        self.matrix.set(matrix);
++        if self.matrix.replace(matrix) != matrix {
++            transform_changed();
++        }
+     }
+ 
+     fn name(&self) -> Option<AvmString<'gc>> {
+@@ -684,7 +699,17 @@ impl<'gc> DisplayObjectBase<'gc> {
      /// You should almost always use `DisplayObject.set_parent` instead, which
      /// properly handles 'orphan' movie clips
      fn set_parent_ignoring_orphan_list(this: &Write<Self>, parent: Option<DisplayObject<'gc>>) {
 -        unlock!(this, Self, parent).set(parent)
 +        unlock!(this, Self, parent).set(parent);
++        transform_changed();
 +        this.path_changed();
 +    }
 +
@@ -18429,7 +18504,7 @@ index f02f5332..ae4c92f0 100644
      }
  
      fn avm1_removed(&self) -> bool {
-@@ -936,7 +945,7 @@ impl<'gc> DisplayObjectBase<'gc> {
+@@ -936,7 +961,7 @@ impl<'gc> DisplayObjectBase<'gc> {
  
  /// Indicates which kind of bounds should be returned by `self_bounds`.
  /// In most cases `BoundsMode::Engine` should be used.
@@ -18438,7 +18513,7 @@ index f02f5332..ae4c92f0 100644
  pub enum BoundsMode {
      /// The bounds visible on the stage (e.g. takes MorphShape ratio into
      /// account). Used for hit testing and rendering.
-@@ -1360,7 +1369,9 @@ pub trait TDisplayObject<'gc>:
+@@ -1360,7 +1385,9 @@ pub trait TDisplayObject<'gc>:
  
      #[no_dynamic]
      fn set_depth(self, depth: Depth) {
@@ -18449,7 +18524,7 @@ index f02f5332..ae4c92f0 100644
      }
  
      /// The untransformed inherent bounding box of this object.
-@@ -1425,6 +1436,11 @@ pub trait TDisplayObject<'gc>:
+@@ -1425,6 +1452,11 @@ pub trait TDisplayObject<'gc>:
      ///
      /// The `mode` parameter indicates which kind of bounds to return.
      fn bounds_with_transform(self, matrix: &Matrix, mode: BoundsMode) -> Rectangle<Twips> {
@@ -18461,7 +18536,7 @@ index f02f5332..ae4c92f0 100644
          // A scroll rect completely overrides an object's bounds,
          // and can even grow the bounding box to be larger than the actual content
          if let Some(scroll_rect) = self.scroll_rect() {
-@@ -1440,6 +1456,7 @@ pub trait TDisplayObject<'gc>:
+@@ -1440,6 +1472,7 @@ pub trait TDisplayObject<'gc>:
          let mut bounds = *matrix * self.self_bounds(mode);
  
          if let Some(ctr) = self.as_container() {
@@ -18469,7 +18544,7 @@ index f02f5332..ae4c92f0 100644
              for child in ctr.iter_render_list() {
                  let matrix = *matrix * child.base().matrix();
                  bounds = bounds.union(&child.bounds_with_transform(&matrix, mode));
-@@ -1496,6 +1513,7 @@ pub trait TDisplayObject<'gc>:
+@@ -1496,6 +1529,7 @@ pub trait TDisplayObject<'gc>:
      /// It is the callers responsibility to do so.
      fn set_matrix(self, matrix: Matrix) {
          self.base().set_matrix(matrix);
@@ -18477,7 +18552,30 @@ index f02f5332..ae4c92f0 100644
      }
  
      /// Sets the color transform of this object.
-@@ -1877,7 +1895,32 @@ pub trait TDisplayObject<'gc>:
+@@ -1524,6 +1558,14 @@ pub trait TDisplayObject<'gc>:
+     /// without applying the translation of this object's own scroll rect.
+     #[no_dynamic]
+     fn local_to_global_matrix_without_own_scroll_rect(self) -> Matrix {
++        // Kept until anything moves: a hit test of a clip with hundreds of children asks for each child's, and
++        // walking up from each every time was a quarter of Superfighters' time. Worked out from the object up,
++        // as before: from the parent's kept one, rounding would give other twips than Flash.
++        let changes = transform_changes();
++        let (kept_at, kept) = self.base().world.get();
++        if kept_at == changes {
++            return kept;
++        }
+         let mut node = self.parent();
+         let mut matrix = self.base().matrix();
+         while let Some(display_object) = node {
+@@ -1538,6 +1580,7 @@ pub trait TDisplayObject<'gc>:
+             matrix = display_object.base().matrix() * matrix;
+             node = display_object.parent();
+         }
++        self.base().world.set((changes, matrix));
+         matrix
+     }
+ 
+@@ -1877,7 +1920,32 @@ pub trait TDisplayObject<'gc>:
  
      #[no_dynamic]
      fn set_name(self, mc: &Mutation<'gc>, name: AvmString<'gc>) {
@@ -18511,7 +18609,7 @@ index f02f5332..ae4c92f0 100644
      }
  
      fn filters(self) -> Ref<'gc, [Filter]> {
-@@ -1893,16 +1936,29 @@ pub trait TDisplayObject<'gc>:
+@@ -1893,16 +1961,29 @@ pub trait TDisplayObject<'gc>:
      /// Returns the dot-syntax path to this display object, e.g. `_level0.foo.clip`
      #[no_dynamic]
      fn path(self) -> WString {
@@ -18549,7 +18647,7 @@ index f02f5332..ae4c92f0 100644
      }
  
      /// Returns the Flash 4 slash-syntax path to this display object, e.g. `/foo/clip`.
-@@ -1956,12 +2012,40 @@ pub trait TDisplayObject<'gc>:
+@@ -1956,12 +2037,40 @@ pub trait TDisplayObject<'gc>:
          self.base().parent()
      }
  
@@ -18590,7 +18688,7 @@ index f02f5332..ae4c92f0 100644
          let parent_removed = had_parent && parent.is_none();
  
          if parent_removed {
-@@ -2496,9 +2580,18 @@ pub trait TDisplayObject<'gc>:
+@@ -2496,9 +2605,18 @@ pub trait TDisplayObject<'gc>:
      /// Run any frame scripts (if they exist and this object needs to run them).
      fn run_frame_scripts(self, context: &mut UpdateContext<'gc>) {
          if let Some(container) = self.as_container() {
@@ -18609,7 +18707,7 @@ index f02f5332..ae4c92f0 100644
          }
      }
  
-@@ -2509,8 +2602,10 @@ pub trait TDisplayObject<'gc>:
+@@ -2509,8 +2627,11 @@ pub trait TDisplayObject<'gc>:
      fn pre_render(self, _context: &mut RenderContext<'_, 'gc>) {
          let this = self.base();
          this.clear_invalidate_flag();
@@ -18617,12 +18715,13 @@ index f02f5332..ae4c92f0 100644
 -            .set(this.has_scroll_rect().then(|| this.next_scroll_rect.get()));
 +        let scroll_rect = this.has_scroll_rect().then(|| this.next_scroll_rect.get());
 +        if this.scroll_rect.replace(scroll_rect) != scroll_rect {
++            transform_changed();
 +            self.forget_bounds();
 +        }
      }
  
      fn render_self(self, _context: &mut RenderContext<'_, 'gc>) {}
-@@ -2847,6 +2942,7 @@ pub trait TDisplayObject<'gc>:
+@@ -2847,6 +2968,7 @@ pub trait TDisplayObject<'gc>:
      /// If this object or any ancestor is marked as cacheAsBitmap, it will invalidate that cache.
      #[no_dynamic]
      fn invalidate_cached_bitmap(self) {
@@ -18630,7 +18729,7 @@ index f02f5332..ae4c92f0 100644
          if self.base().invalidate_cached_bitmap() {
              // Don't inform ancestors if we've already done so this frame
              if let Some(parent) = self.parent() {
-@@ -2855,6 +2951,19 @@ pub trait TDisplayObject<'gc>:
+@@ -2855,6 +2977,19 @@ pub trait TDisplayObject<'gc>:
          }
      }
  
@@ -18650,13 +18749,26 @@ index f02f5332..ae4c92f0 100644
      /// Retrieve a named property from the AVM1 object.
      ///
      /// This is required as some boolean properties in AVM1 can in fact hold any value.
-@@ -2983,6 +3092,16 @@ impl<'gc> DisplayObject<'gc> {
+@@ -2983,6 +3118,29 @@ impl<'gc> DisplayObject<'gc> {
      }
  }
  
 +thread_local! {
 +    /// How many times a path that some object keeps may have changed.
 +    static PATH_CHANGES: Cell<u32> = const { Cell::new(0) };
++    /// How many times an object's place on the stage may have changed: a matrix, a parent or a scroll rect.
++    /// Kept places hold while this stays the same; it starts above the 0 that new objects keep.
++    static TRANSFORM_CHANGES: Cell<u64> = const { Cell::new(1) };
++}
++
++#[inline]
++fn transform_changes() -> u64 {
++    TRANSFORM_CHANGES.with(|c| c.get())
++}
++
++#[inline]
++fn transform_changed() {
++    TRANSFORM_CHANGES.with(|c| c.set(c.get() + 1));
 +}
 +
 +/// Tells whether kept paths are still right: they are while this doesn't change.
@@ -18667,7 +18779,7 @@ index f02f5332..ae4c92f0 100644
  bitflags! {
      /// Bit flags used by `DisplayObject`.
      #[derive(Clone, Copy)]
-@@ -3060,11 +3179,23 @@ bitflags! {
+@@ -3060,11 +3218,23 @@ bitflags! {
          /// `Sprite.constructChildren`).
          const MANUAL_FRAME_CONSTRUCT  = 1 << 16;
  

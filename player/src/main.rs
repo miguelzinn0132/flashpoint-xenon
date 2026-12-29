@@ -129,7 +129,7 @@ fn play(id: &str, title: &str, canvas: &mut Canvas, cursor: &mut Cursor, workers
             if menu.is_none() {
                 cursor.place(session.usb_at);
             }
-            cursor.read(settings);
+            cursor.read(settings, Some(id));
             let mut with_keys = *pad;
             with_keys.buttons |= if menu.is_some() { keys.buttons } else { keys.buttons & BACK };
             if cursor.buttons & host::mouse_button::MIDDLE != 0 {
@@ -317,7 +317,7 @@ fn main() {
         let typing = browser.typing();
         let mut with_keys = *pad;
         with_keys.buttons |= keys.buttons;
-        cursor.read(&settings);
+        cursor.read(&settings, None);
         let mut pressed = presses.next(&with_keys);
         ui::note_input(&keys, &pad, pressed);
         if typing {

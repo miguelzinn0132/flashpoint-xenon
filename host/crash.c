@@ -72,6 +72,9 @@ void crash_note(const char *line) {
 // dashboard. The thread failing again while it fails gets false, and ends at once.
 static int failing;
 static __thread bool failing_here;
+bool crash_claim(void) {
+	return !__atomic_exchange_n(&failing, 1, __ATOMIC_ACQ_REL);
+}
 bool crash_first(void) {
 	if (!__atomic_exchange_n(&failing, 1, __ATOMIC_ACQ_REL)) return failing_here = true;
 	if (failing_here) return false;
