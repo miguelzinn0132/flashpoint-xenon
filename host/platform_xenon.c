@@ -606,28 +606,18 @@ bool platform_pad(unsigned index, int32_t state[7]) {
 		if (index == 0 && frames >= said) said = frames + 100, host_log("pad at frame %u: %d %d %d %d %x", frames, (int)state[0], (int)state[1], (int)state[2], (int)state[3], (unsigned)state[6]);
 		return index == 0;
 	}
-	// Asking after an empty port is slow, so it's asked once a second. A controller that's there is asked at most
-	// every 8 ms: the game's loop comes by every 2 ms while it waits to draw, and asking each time was 7% of
-	// Superfighters' time; 8 ms is shorter than any press.
-	static uint64_t next[4], asked[4];
-	static int32_t kept[4][7];
+	// Asking after an empty port is slow, so it's asked once a second.
+	static uint64_t next[4];
 	struct timespec t;
 	clock_gettime(CLOCK_MONOTONIC, &t);
-	uint64_t now_us = (uint64_t)t.tv_sec * 1000000 + (uint64_t)t.tv_nsec / 1000;
-	uint64_t now = now_us / 1000;
+	uint64_t now = (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000;
 	if (index > 3 || now < next[index]) return false;
-	if (asked[index] && now_us - asked[index] < 8000) {
-		memcpy(state, kept[index], sizeof kept[index]);
-		return true;
-	}
 	INPUT_STATE in;
 	if (XamInputGetState(index, 1, &in)) {
 		next[index] = now + 1000;
-		asked[index] = 0;
 		return false;
 	}
 	next[index] = 0;
-	asked[index] = now_us;
 	static const uint16_t buttons[15] = {INPUT_GAMEPAD_A, INPUT_GAMEPAD_B, INPUT_GAMEPAD_X, INPUT_GAMEPAD_Y, INPUT_GAMEPAD_BACK,
 		INPUT_GAMEPAD_GUIDE, INPUT_GAMEPAD_START, INPUT_GAMEPAD_LEFT_THUMB, INPUT_GAMEPAD_RIGHT_THUMB, INPUT_GAMEPAD_LEFT_SHOULDER,
 		INPUT_GAMEPAD_RIGHT_SHOULDER, INPUT_GAMEPAD_DPAD_UP, INPUT_GAMEPAD_DPAD_DOWN, INPUT_GAMEPAD_DPAD_LEFT, INPUT_GAMEPAD_DPAD_RIGHT};
@@ -641,7 +631,6 @@ bool platform_pad(unsigned index, int32_t state[7]) {
 	state[6] = 0;
 	for (int i = 0; i < 15; i++)
 		if (g->buttons & buttons[i]) state[6] |= 1 << i;
-	memcpy(kept[index], state, sizeof kept[index]);
 	return true;
 }
 
