@@ -1,6 +1,6 @@
 # Roadmap
 
-Where flashpoint-xenon stands at 0.4.1 (2026-12-29), what holds games back, and what to work on, in order. The items
+Where flashpoint-xenon stands at 0.4.2 (2026-12-30), what holds games back, and what to work on, in order. The items
 were measured on the console and the PC on 2026-12-29 before being kept; what the measurements showed is under each one.
 Gains marked "guess" haven't been measured.
 
@@ -208,11 +208,9 @@ them, so they wait.
 
 ## Done recently
 
-- 2026-12-30: Super Mario 63's heavy scene 21–23 to 29–32 fps (mouse pick, places from the parent,
-  button names, shapes kept for hit tests); Super House of Dead Ninjas 18.5 to 27.5 fps (above, 7.2); the profile
-  build names what it counts once per report (Superfighters ran at 3 fps in it).
-
-- 2026-12-29: hit tests keep each object's place on the stage (Superfighters: 33% of its time to under 1%); mouse
-  settings per game; crashes with the mouse hooks in reach the dashboard.
+- 0.4.2: Super Mario 63's heavy scene 21–23 to 29–32 fps (mouse pick, places from the parent, button names,
+  shapes kept for hit tests); Super House of Dead Ninjas 18.5 to 27.5 fps (above, 7.2); hit tests keep each object's
+  place on the stage (Superfighters: 33% of its time to under 1%); mouse settings per game; crashes with the mouse
+  hooks in reach the dashboard; the profile build names what it counts once per report.
 - 0.4.1: USB keyboard and mouse; the swap on by default.
 - 0.4.0: a faster swap (LZ4, grouped writes) with a live warning.
