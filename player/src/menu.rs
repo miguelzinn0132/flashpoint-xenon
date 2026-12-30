@@ -67,7 +67,7 @@ pub struct Menu {
     inner: &'static str,
 }
 /// The controls are in two columns of this many, the last place being the button that resets them.
-/// The controls page: the inputs, then the mouse speed and going back to the default controls, in two columns.
+/// The controls page: the inputs, then the cursor speed and going back to the default controls, in two columns.
 const MOUSE: usize = INPUTS.len();
 const RESET: usize = MOUSE + 1;
 const ROWS: usize = (RESET + 1).div_ceil(2);
@@ -398,7 +398,7 @@ impl Menu {
                     c.fill(p, 400.0, y, 480.0, 40.0, if on { FOCUS } else { FIELD });
                     ui::hit(400.0, y, 480.0, 40.0, Hit::Item(n));
                     if *item == Item::UsbSensitivity {
-                        // A bar of steps, as the controls' mouse speed has.
+                        // A bar of steps, as the controls' cursor speed has.
                         let speed = settings.usb_sensitivity(self.id());
                         let changed = speed != if self.game.is_some() { settings.usb_sensitivity(None) } else { USB_SENSITIVITY };
                         c.write(p, "Sensitivity", style(20), 414.0, y + 7.0, 170.0, if on { EDGE } else { WHITE });
@@ -484,7 +484,7 @@ impl Menu {
                     if n == MOUSE {
                         let speed = settings.mouse_speed(self.id(), *player);
                         let usual = if self.game.is_some() { settings.mouse_speed(None, *player) } else { crate::settings::MOUSE_SPEED };
-                        c.write(p, "Mouse speed", style(19), x + 14.0, y + 7.0, 150.0, color);
+                        c.write(p, "Cursor speed", style(19), x + 14.0, y + 7.0, 150.0, color);
                         // A bar of steps, the speed's filled in.
                         for step in 0..MOUSE_SPEEDS {
                             let filled = step < speed;

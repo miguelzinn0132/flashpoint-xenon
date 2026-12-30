@@ -40,6 +40,17 @@ unsafe extern "C" {
     fn http_post(url: *const u8, url_len: u32, body: *const u8, body_len: u32) -> i32;
 }
 
+/// Blends `h` rows of `w` pixels of `from` over `to`'s, premultiplied, with the host's vectors: the rows are
+/// `from_stride` and `to_stride` pixels apart.
+pub fn blend_over(to: &mut [u32], to_stride: usize, from: &[u32], from_stride: usize, w: usize, h: usize) {
+    if w == 0 || h == 0 {
+        return;
+    }
+    assert!(to.len() >= (h - 1) * to_stride + w && from.len() >= (h - 1) * from_stride + w, "a blend past its pixels");
+    // SAFETY: the rows are within the slices, as just checked, and of different pictures.
+    unsafe { blend_rows(to.as_mut_ptr(), to_stride as u32 * 4, from.as_ptr(), from_stride as u32 * 4, w as u32, h as u32, 0) }
+}
+
 /// Has Ruffle blend pictures with the host's code.
 pub fn blend_natively() {
     ruffle_core::set_blend_rows(blend_rows);

@@ -35,37 +35,59 @@ static inline Words scale(Halves channels, Floats by) {
 }
 enum { LINE = 128, AHEAD = 4 * LINE, ROWS_AHEAD = 4 };
 
+// One block of four pixels: `over` on `below`. Right for every pixel: one that's clear leaves `below`, and a solid
+// one takes `over`, as below * 1 / 256 rounds down to nothing.
+static inline Bytes blend_quad(Bytes over, Bytes below, Bytes force) {
+	const Bytes zero = vec_splat_u8(0);
+	const Words alpha = {255, 255, 255, 255}, whole = {256, 256, 256, 256};
+	const Words alphas = vec_and((Words)over, alpha);
+	const Halves high = (Halves)vec_mergeh(zero, below), low = (Halves)vec_mergel(zero, below);
+	// What's left of each pixel, over 256.
+	const Floats rest = vec_ctf(vec_sub(whole, alphas), 8);
+	const Words p0 = scale(vec_mergeh((Halves)zero, high), vec_splat(rest, 0));
+	const Words p1 = scale(vec_mergel((Halves)zero, high), vec_splat(rest, 1));
+	const Words p2 = scale(vec_mergeh((Halves)zero, low), vec_splat(rest, 2));
+	const Words p3 = scale(vec_mergel((Halves)zero, low), vec_splat(rest, 3));
+	return vec_or(vec_add(over, vec_pack(vec_pack(p0, p1), vec_pack(p2, p3))), force);
+}
+
 static void blend_row(uint8_t *to, const uint8_t *from, uint32_t n, uint32_t forced) {
 	uint32_t before = (16 - ((uintptr_t)to & 15) & 15) / 4;
 	if (before > n) before = n;
 	blend_some(to, from, before, forced);
 	to += 4 * before, from += 4 * before, n -= before;
 	const Bytes zero = vec_splat_u8(0);
-	const Words alpha = {255, 255, 255, 255}, whole = {256, 256, 256, 256};
+	const Words alpha = {255, 255, 255, 255};
 	const Bytes force = (Bytes)(forced ? alpha : (Words)zero), shift = vec_lvsl(0, from);
 	const uint32_t quads = n / 4 * 16;
-	for (uint32_t at = 0; at < quads; at += 16) {
+	uint32_t at = 0;
+	// Four blocks at a time, whose sums don't wait on each other: the console's CPU runs in order, and one block's
+	// chain of conversions and products alone left it waiting most of the time.
+	for (; at + 64 <= quads; at += 64) {
 		if (at % LINE == 0 && at + AHEAD < quads) {
 			__asm__ volatile("dcbt 0, %0" : : "r"(from + at + AHEAD));
 			__asm__ volatile("dcbt 0, %0" : : "r"(to + at + AHEAD));
 		}
-		// The second load is of the last byte's block, so nothing past the row's own blocks is read.
+		// The last load is of the last byte's block, so nothing past the row's own blocks is read.
+		const Bytes b0 = vec_ld(at, from), b1 = vec_ld(at + 16, from), b2 = vec_ld(at + 32, from), b3 = vec_ld(at + 48, from);
+		const Bytes b4 = vec_ld(at + 63, from);
+		const Bytes o0 = vec_perm(b0, b1, shift), o1 = vec_perm(b1, b2, shift), o2 = vec_perm(b2, b3, shift), o3 = vec_perm(b3, b4, shift);
+		if (!forced && vec_all_eq(vec_or(vec_or(o0, o1), vec_or(o2, o3)), zero)) continue;
+		const Words a = vec_and(vec_and((Words)o0, (Words)o1), vec_and((Words)o2, (Words)o3));
+		if (vec_all_eq(vec_and(a, alpha), alpha)) {
+			vec_st(vec_or(o0, force), at, to), vec_st(vec_or(o1, force), at + 16, to);
+			vec_st(vec_or(o2, force), at + 32, to), vec_st(vec_or(o3, force), at + 48, to);
+			continue;
+		}
+		const Bytes d0 = vec_ld(at, to), d1 = vec_ld(at + 16, to), d2 = vec_ld(at + 32, to), d3 = vec_ld(at + 48, to);
+		const Bytes r0 = blend_quad(o0, d0, force), r1 = blend_quad(o1, d1, force);
+		const Bytes r2 = blend_quad(o2, d2, force), r3 = blend_quad(o3, d3, force);
+		vec_st(r0, at, to), vec_st(r1, at + 16, to), vec_st(r2, at + 32, to), vec_st(r3, at + 48, to);
+	}
+	for (; at < quads; at += 16) {
 		const Bytes over = vec_perm(vec_ld(at, from), vec_ld(at + 15, from), shift);
 		if (vec_all_eq(over, zero) && !forced) continue;
-		Bytes out = over;
-		const Words alphas = vec_and((Words)over, alpha);
-		if (!vec_all_eq(alphas, alpha)) {
-			const Bytes below = vec_ld(at, to);
-			const Halves high = (Halves)vec_mergeh(zero, below), low = (Halves)vec_mergel(zero, below);
-			// What's left of each pixel, over 256.
-			const Floats rest = vec_ctf(vec_sub(whole, alphas), 8);
-			const Words p0 = scale(vec_mergeh((Halves)zero, high), vec_splat(rest, 0));
-			const Words p1 = scale(vec_mergel((Halves)zero, high), vec_splat(rest, 1));
-			const Words p2 = scale(vec_mergeh((Halves)zero, low), vec_splat(rest, 2));
-			const Words p3 = scale(vec_mergel((Halves)zero, low), vec_splat(rest, 3));
-			out = vec_or(vec_add(over, vec_pack(vec_pack(p0, p1), vec_pack(p2, p3))), force);
-		}
-		vec_st(out, at, to);
+		vec_st(blend_quad(over, vec_ld(at, to), force), at, to);
 	}
 	blend_some(to + quads, from + quads, n % 4, forced);
 }

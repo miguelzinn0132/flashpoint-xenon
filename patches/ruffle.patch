@@ -7168,7 +7168,7 @@ index b500c9c0..29604ff1 100644
              playerglobals_domain,
              stage_domain,
 diff --git a/core/src/avm2/activation.rs b/core/src/avm2/activation.rs
-index 811b9906..8dc3b003 100644
+index 811b9906..0e87685f 100644
 --- a/core/src/avm2/activation.rs
 +++ b/core/src/avm2/activation.rs
 @@ -4,6 +4,7 @@ use crate::avm2::Multiname;
@@ -7612,7 +7612,7 @@ index 811b9906..8dc3b003 100644
 +                self.stack.set_stack_pointer(top as usize);
 +                ip = resume as usize;
 +                #[cfg(feature = "probe")]
-+                crate::probe::left(|| jit::left_at(&method, ip));
++                crate::probe::left((method.address(), ip), || jit::left_at(&method, ip));
 +                if let Some(better) = jit::left(self, &method, code, ip, None) {
 +                    return self.run_ops::<COMPILED>(method, Some(&better), &[], From::Op(ip));
 +                }
@@ -8830,7 +8830,7 @@ index 811b9906..8dc3b003 100644
  
 +        #[cfg(feature = "probe")]
 +        if let Some(called) = receiver.vtable(self).get_method(index) {
-+            crate::probe::called(|| jit::described(&called));
++            crate::probe::called(called.address(), || jit::described(&called));
 +        }
          let value = receiver.call_method_with_args(index, args, self)?;
  
@@ -14696,7 +14696,7 @@ index 00000000..0edeff7b
 +    )
 +}
 diff --git a/core/src/avm2/method.rs b/core/src/avm2/method.rs
-index 9838a5db..9d396c8f 100644
+index 9838a5db..05e6d6de 100644
 --- a/core/src/avm2/method.rs
 +++ b/core/src/avm2/method.rs
 @@ -7,18 +7,18 @@ use crate::avm2::error::{
@@ -14749,7 +14749,7 @@ index 9838a5db..9d396c8f 100644
  
      /// Whether or not this method was declared as a free-standing function.
      ///
-@@ -148,6 +156,49 @@ struct MethodData<'gc> {
+@@ -148,6 +156,57 @@ struct MethodData<'gc> {
      is_unchecked: bool,
  }
  
@@ -14796,10 +14796,18 @@ index 9838a5db..9d396c8f 100644
 +    }
 +}
 +
++impl Method<'_> {
++    /// Where the method is, which tells it apart from the others alive.
++    #[cfg(feature = "probe")]
++    pub fn address(&self) -> usize {
++        Gc::as_ptr(self.0) as usize
++    }
++}
++
  impl PartialEq for Method<'_> {
      fn eq(&self, other: &Self) -> bool {
          Gc::ptr_eq(self.0, other.0)
-@@ -197,6 +248,9 @@ impl<'gc> Method<'gc> {
+@@ -197,6 +256,9 @@ impl<'gc> Method<'gc> {
              }
          }
  
@@ -14809,7 +14817,7 @@ index 9838a5db..9d396c8f 100644
          let mut native_info = None;
          if method.flags.contains(AbcMethodFlags::NATIVE) {
              if txunit.domain().is_playerglobals_domain(activation.avm2()) {
-@@ -233,12 +287,15 @@ impl<'gc> Method<'gc> {
+@@ -233,12 +295,15 @@ impl<'gc> Method<'gc> {
                  abc: txunit.abc(),
                  abc_method: abc_method.0,
                  abc_method_body,
@@ -14826,7 +14834,7 @@ index 9838a5db..9d396c8f 100644
                  is_function,
                  is_unchecked: is_function && all_params_unchecked,
              },
-@@ -280,6 +337,28 @@ impl<'gc> Method<'gc> {
+@@ -280,6 +345,28 @@ impl<'gc> Method<'gc> {
          }
      }
  
@@ -14855,7 +14863,7 @@ index 9838a5db..9d396c8f 100644
      #[inline]
      pub fn verify(self, activation: &mut Activation<'_, 'gc>) -> Result<(), Error<'gc>> {
          // TODO: avmplus seems to eagerly verify some methods
-@@ -287,6 +366,13 @@ impl<'gc> Method<'gc> {
+@@ -287,6 +374,13 @@ impl<'gc> Method<'gc> {
          match &self.0.method_kind {
              MethodKind::Bytecode { verified_info } if verified_info.get().is_none() => {
                  let info = crate::avm2::verify::verify_method(activation, self)?;
@@ -14869,7 +14877,7 @@ index 9838a5db..9d396c8f 100644
  
                  Gc::write(activation.gc(), self.0);
  
-@@ -309,6 +395,11 @@ impl<'gc> Method<'gc> {
+@@ -309,6 +403,11 @@ impl<'gc> Method<'gc> {
          &self.0.resolved_info.get().unwrap().param_config
      }
  
@@ -14881,7 +14889,7 @@ index 9838a5db..9d396c8f 100644
      pub fn resolved_return_type(self) -> Option<Class<'gc>> {
          self.0.resolved_info.get().unwrap().return_type
      }
-@@ -320,6 +411,14 @@ impl<'gc> Method<'gc> {
+@@ -320,6 +419,14 @@ impl<'gc> Method<'gc> {
          }
      }
  
@@ -14896,7 +14904,7 @@ index 9838a5db..9d396c8f 100644
      /// Resolve the classes used in this method's signature and return type.
      #[inline(never)]
      pub fn resolve_info(self, activation: &mut Activation<'_, 'gc>) -> Result<(), Error<'gc>> {
-@@ -367,20 +466,20 @@ impl<'gc> Method<'gc> {
+@@ -367,20 +474,20 @@ impl<'gc> Method<'gc> {
      ///
      /// Variadic methods shove excess parameters into a final register.
      pub fn is_variadic(self) -> bool {
@@ -14920,7 +14928,7 @@ index 9838a5db..9d396c8f 100644
      }
  
      pub fn method_kind(&self) -> &MethodKind<'gc> {
-@@ -464,10 +563,7 @@ impl<'gc> Method<'gc> {
+@@ -464,10 +571,7 @@ impl<'gc> Method<'gc> {
          }
      }
  
@@ -17607,7 +17615,7 @@ index b02a3cdb..748d837b 100644
      pub fn spawn_local(&self, future: OwnedFuture<(), Error>) {
          wasm_bindgen_futures::spawn_local(async move {
 diff --git a/core/src/bitmap/bitmap_data.rs b/core/src/bitmap/bitmap_data.rs
-index 851671aa..0874d25a 100644
+index 851671aa..6dbca588 100644
 --- a/core/src/bitmap/bitmap_data.rs
 +++ b/core/src/bitmap/bitmap_data.rs
 @@ -45,7 +45,9 @@ impl LehmerRng {
@@ -17653,7 +17661,19 @@ index 851671aa..0874d25a 100644
      pub fn read_area(
          &self,
          read_area: PixelRegion,
-@@ -367,9 +387,18 @@ impl<'gc> BitmapData<'gc> {
+@@ -309,6 +329,11 @@ impl<'gc> BitmapData<'gc> {
+         self.0.disposed()
+     }
+ 
++    /// Whether the CPU's pixels may go, once all are on the GPU (`BitmapRawData::can_shed`).
++    pub fn can_shed(&self) -> bool {
++        self.0.can_shed()
++    }
++
+     pub fn transparency(&self) -> bool {
+         self.0.transparency()
+     }
+@@ -367,9 +392,18 @@ impl<'gc> BitmapData<'gc> {
  #[collect(no_drop)]
  pub struct BitmapRawData<'gc> {
      /// The pixels in the bitmap, stored as a array of pre-multiplied ARGB colour values
@@ -17672,7 +17692,7 @@ index 851671aa..0874d25a 100644
      width: u32,
      height: u32,
      transparency: bool,
-@@ -477,6 +506,9 @@ mod wrapper {
+@@ -477,6 +511,9 @@ mod wrapper {
                  mc,
                  BitmapRawData {
                      pixels: Vec::new(),
@@ -17682,7 +17702,7 @@ index 851671aa..0874d25a 100644
                      width: 0,
                      height: 0,
                      transparency: false,
-@@ -500,6 +532,9 @@ mod wrapper {
+@@ -500,6 +537,9 @@ mod wrapper {
              let data = self.sync(renderer).borrow();
              BitmapRawData {
                  pixels: data.pixels.clone(),
@@ -17692,7 +17712,7 @@ index 851671aa..0874d25a 100644
                  width: data.width,
                  height: data.height,
                  transparency: data.transparency,
-@@ -526,6 +561,7 @@ mod wrapper {
+@@ -526,6 +566,7 @@ mod wrapper {
                  .borrow_mut();
              match std::mem::replace(&mut write.dirty_state, DirtyState::Clean) {
                  DirtyState::GpuModified(sync_handle, bounds) => {
@@ -17700,7 +17720,7 @@ index 851671aa..0874d25a 100644
                      renderer
                          .resolve_sync_handle(
                              sync_handle,
-@@ -566,6 +602,16 @@ mod wrapper {
+@@ -566,6 +607,16 @@ mod wrapper {
          pub fn overwrite_cpu_pixels_from_gpu(
              &self,
              mc: &Mutation<'gc>,
@@ -17717,7 +17737,18 @@ index 851671aa..0874d25a 100644
          ) -> (GcRefLock<'gc, BitmapRawData<'gc>>, Option<PixelRegion>) {
              let mut write = self.0.borrow_mut(mc);
              let dirty_rect = match write.dirty_state {
-@@ -729,6 +775,19 @@ impl std::fmt::Debug for BitmapRawData<'_> {
+@@ -620,6 +671,10 @@ mod wrapper {
+             self.0.borrow().disposed
+         }
+ 
++        pub fn can_shed(&self) -> bool {
++            self.0.borrow().can_shed()
++        }
++
+         pub fn transparency(&self) -> bool {
+             self.0.borrow().transparency
+         }
+@@ -729,6 +784,19 @@ impl std::fmt::Debug for BitmapRawData<'_> {
      }
  }
  
@@ -17737,7 +17768,7 @@ index 851671aa..0874d25a 100644
  impl<'gc> BitmapRawData<'gc> {
      pub fn new(width: u32, height: u32, transparency: bool, fill_color: u32) -> Self {
          Self {
-@@ -736,6 +795,9 @@ impl<'gc> BitmapRawData<'gc> {
+@@ -736,6 +804,9 @@ impl<'gc> BitmapRawData<'gc> {
                  Color::bgra_u32(fill_color).to_premultiplied_alpha(transparency);
                  width as usize * height as usize
              ],
@@ -17747,7 +17778,7 @@ index 851671aa..0874d25a 100644
              width,
              height,
              transparency,
-@@ -757,6 +819,9 @@ impl<'gc> BitmapRawData<'gc> {
+@@ -757,6 +828,9 @@ impl<'gc> BitmapRawData<'gc> {
      ) -> Self {
          Self {
              pixels,
@@ -17757,7 +17788,7 @@ index 851671aa..0874d25a 100644
              width,
              height,
              transparency,
-@@ -774,6 +839,45 @@ impl<'gc> BitmapRawData<'gc> {
+@@ -774,6 +848,45 @@ impl<'gc> BitmapRawData<'gc> {
          self.disposed
      }
  
@@ -17803,7 +17834,7 @@ index 851671aa..0874d25a 100644
      pub fn dispose(&mut self) {
          self.width = 0;
          self.height = 0;
-@@ -977,26 +1081,19 @@ fn copy_pixels_to_bitmapdata(
+@@ -977,26 +1090,19 @@ fn copy_pixels_to_bitmapdata(
  ) {
      let buffer_width_pixels = buffer_width / 4;
  
@@ -17844,7 +17875,7 @@ index 851671aa..0874d25a 100644
      }
  }
 diff --git a/core/src/bitmap/operations.rs b/core/src/bitmap/operations.rs
-index 206ed5b4..a5420296 100644
+index 206ed5b4..75ede30b 100644
 --- a/core/src/bitmap/operations.rs
 +++ b/core/src/bitmap/operations.rs
 @@ -26,6 +26,9 @@ use std::cell::{Ref, RefMut};
@@ -17936,7 +17967,7 @@ index 206ed5b4..a5420296 100644
      copy_on_cpu(
          context.gc(),
          context.renderer,
-@@ -1080,8 +1122,34 @@ pub fn copy_pixels<'gc>(
+@@ -1080,8 +1122,36 @@ pub fn copy_pixels<'gc>(
          target,
          source_region,
          dest_region,
@@ -17954,7 +17985,9 @@ index 206ed5b4..a5420296 100644
 +/// into a picture of its own as a level starts, some 1,000 of them in one frame, whose pixels nothing reads again, and
 +/// that with them didn't fit. The GPU's come back if a script asks, once: a picture read keeps its pixels from then.
 +pub(crate) fn shed_after_cpu_write<'gc>(context: &mut UpdateContext<'gc>, target: BitmapData<'gc>) {
-+    if target.width() * target.height() < SHED_PIXELS || target.disposed() {
++    // Asked first: a picture that keeps its pixels needn't go to the GPU after each copy. Super House of Dead Ninjas
++    // builds its screen of 186 copies a frame, and each copy sent its part on: four screens' pixels, mostly over again.
++    if target.width() * target.height() < SHED_PIXELS || target.disposed() || !target.can_shed() {
 +        return;
 +    }
 +    let handle = target.bitmap_handle(context.gc(), context.renderer);
@@ -17972,7 +18005,7 @@ index 206ed5b4..a5420296 100644
  }
  
  #[expect(clippy::too_many_arguments)]
-@@ -1630,6 +1698,7 @@ pub fn apply_filter<'gc>(
+@@ -1630,6 +1700,7 @@ pub fn apply_filter<'gc>(
              dest_region,
              false,
          );
@@ -17980,7 +18013,7 @@ index 206ed5b4..a5420296 100644
          return;
      }
  
-@@ -1705,21 +1774,42 @@ fn blend_and_transform<'gc>(
+@@ -1705,21 +1776,42 @@ fn blend_and_transform<'gc>(
      } else {
          let source = source.read_area(source_region, context.renderer);
          let opaque = !dest.transparency();
@@ -18038,7 +18071,7 @@ index 206ed5b4..a5420296 100644
          }
      }
  
-@@ -1815,6 +1905,7 @@ pub fn draw<'gc>(
+@@ -1815,6 +1907,7 @@ pub fn draw<'gc>(
                          source.transparency(), // If transparent source, blend the pixels. Otherwise they'll be 0xFF alpha and nothing to blend.
                      );
                  }
@@ -18046,7 +18079,7 @@ index 206ed5b4..a5420296 100644
                  return Ok(());
              }
          }
-@@ -1898,8 +1989,12 @@ pub fn draw<'gc>(
+@@ -1898,8 +1991,12 @@ pub fn draw<'gc>(
          commands
      };
  
@@ -18060,7 +18093,7 @@ index 206ed5b4..a5420296 100644
      // If we have another dirty area to preserve, expand this to include it
      if let Some(old) = include_dirty_area {
          dirty_region.union(old);
-@@ -1916,6 +2011,9 @@ pub fn draw<'gc>(
+@@ -1916,6 +2013,9 @@ pub fn draw<'gc>(
      match image {
          Some(sync_handle) => {
              write.set_gpu_dirty(context.gc(), sync_handle, dirty_region);
@@ -18399,7 +18432,7 @@ index 00000000..f905fada
 +    }
 +}
 diff --git a/core/src/display_object.rs b/core/src/display_object.rs
-index f02f5332..21621adf 100644
+index f02f5332..d57a7990 100644
 --- a/core/src/display_object.rs
 +++ b/core/src/display_object.rs
 @@ -8,7 +8,7 @@ use crate::avm2::{
@@ -18411,87 +18444,109 @@ index f02f5332..21621adf 100644
  use crate::tag_utils::SwfMovie;
  use crate::types::{Degrees, Percent};
  use crate::vminterface::Instantiator;
-@@ -318,6 +318,10 @@ pub struct DisplayObjectBase<'gc> {
+@@ -318,6 +318,17 @@ pub struct DisplayObjectBase<'gc> {
  
      /// Rectangle used for 9-slice scaling (`DisplayObject.scale9grid`).
      scaling_grid: Cell<Rectangle<Twips>>,
 +
-+    /// `local_to_global_matrix_without_own_scroll_rect` as last worked out, which holds while
-+    /// `transform_changes()` is still the number beside it.
++    /// `local_to_global_matrix_without_own_scroll_rect` as last worked out, at the `transform_changes()` beside it.
++    /// It holds while neither this object nor any of its parents changed after that.
 +    world: Cell<(u64, Matrix)>,
++
++    /// The `transform_changes()` at which this object's matrix, parent or scroll rect last changed.
++    changed_at: Cell<u64>,
++
++    /// Beside `world`: when this object and all its parents only move (`only_shifts`), how many twips all their
++    /// moves and scroll rects add up to; `NOT_SHIFTED` otherwise.
++    world_shift: Cell<u32>,
  }
  
  #[derive(Clone)]
-@@ -363,6 +367,7 @@ impl Default for DisplayObjectBase<'_> {
+@@ -363,6 +374,9 @@ impl Default for DisplayObjectBase<'_> {
              scroll_rect: Cell::new(None),
              next_scroll_rect: Default::default(),
              scaling_grid: Default::default(),
 +            world: Cell::new((0, Matrix::IDENTITY)),
++            changed_at: Cell::new(0),
++            world_shift: Cell::new(NOT_SHIFTED),
          }
      }
  }
-@@ -418,7 +423,9 @@ impl<'gc> DisplayObjectBase<'gc> {
+@@ -418,7 +432,9 @@ impl<'gc> DisplayObjectBase<'gc> {
      }
  
      pub fn set_matrix(&self, matrix: Matrix) {
 -        self.matrix.set(matrix);
 +        if self.matrix.replace(matrix) != matrix {
-+            transform_changed();
++            self.transform_changed();
 +        }
          self.set_scale_rotation_cached(false);
      }
  
-@@ -450,7 +457,9 @@ impl<'gc> DisplayObjectBase<'gc> {
+@@ -450,7 +466,9 @@ impl<'gc> DisplayObjectBase<'gc> {
          let mut matrix = self.matrix.get();
          let changed = matrix.tx != x;
          matrix.tx = x;
 -        self.matrix.set(matrix);
 +        if self.matrix.replace(matrix) != matrix {
-+            transform_changed();
++            self.transform_changed();
 +        }
          self.set_transformed_by_script(true);
          changed
      }
-@@ -463,7 +472,9 @@ impl<'gc> DisplayObjectBase<'gc> {
+@@ -463,7 +481,9 @@ impl<'gc> DisplayObjectBase<'gc> {
          let mut matrix = self.matrix.get();
          let changed = matrix.ty != y;
          matrix.ty = y;
 -        self.matrix.set(matrix);
 +        if self.matrix.replace(matrix) != matrix {
-+            transform_changed();
++            self.transform_changed();
 +        }
          self.set_transformed_by_script(true);
          changed
      }
-@@ -551,7 +562,9 @@ impl<'gc> DisplayObjectBase<'gc> {
+@@ -551,7 +571,9 @@ impl<'gc> DisplayObjectBase<'gc> {
          matrix.b = (scale_x * sin_x) as f32;
          matrix.c = (scale_y * -sin_y) as f32;
          matrix.d = (scale_y * cos_y) as f32;
 -        self.matrix.set(matrix);
 +        if self.matrix.replace(matrix) != matrix {
-+            transform_changed();
++            self.transform_changed();
 +        }
  
          changed
      }
-@@ -629,7 +642,9 @@ impl<'gc> DisplayObjectBase<'gc> {
+@@ -629,7 +651,9 @@ impl<'gc> DisplayObjectBase<'gc> {
          // Negate in 16.16 so -32768 stays -32768, as in FP.
          matrix.c = fixed16_mul_round(sin_y, scale_y).wrapping_neg().to_f32();
          matrix.d = fixed16_mul_round(cos_y, scale_y).to_f32();
 -        self.matrix.set(matrix);
 +        if self.matrix.replace(matrix) != matrix {
-+            transform_changed();
++            self.transform_changed();
 +        }
      }
  
      fn name(&self) -> Option<AvmString<'gc>> {
-@@ -684,7 +699,17 @@ impl<'gc> DisplayObjectBase<'gc> {
+@@ -681,10 +705,30 @@ impl<'gc> DisplayObjectBase<'gc> {
+         self.parent.get()
+     }
+ 
++    /// This object's place on the stage, or its children's, may have changed.
++    #[inline]
++    fn transform_changed(&self) {
++        let changes = TRANSFORM_CHANGES.with(|c| {
++            c.set(c.get() + 1);
++            c.get()
++        });
++        self.changed_at.set(changes);
++    }
++
      /// You should almost always use `DisplayObject.set_parent` instead, which
      /// properly handles 'orphan' movie clips
      fn set_parent_ignoring_orphan_list(this: &Write<Self>, parent: Option<DisplayObject<'gc>>) {
 -        unlock!(this, Self, parent).set(parent)
 +        unlock!(this, Self, parent).set(parent);
-+        transform_changed();
++        this.transform_changed();
 +        this.path_changed();
 +    }
 +
@@ -18504,7 +18559,7 @@ index f02f5332..21621adf 100644
      }
  
      fn avm1_removed(&self) -> bool {
-@@ -936,7 +961,7 @@ impl<'gc> DisplayObjectBase<'gc> {
+@@ -936,7 +980,7 @@ impl<'gc> DisplayObjectBase<'gc> {
  
  /// Indicates which kind of bounds should be returned by `self_bounds`.
  /// In most cases `BoundsMode::Engine` should be used.
@@ -18513,7 +18568,7 @@ index f02f5332..21621adf 100644
  pub enum BoundsMode {
      /// The bounds visible on the stage (e.g. takes MorphShape ratio into
      /// account). Used for hit testing and rendering.
-@@ -1360,7 +1385,9 @@ pub trait TDisplayObject<'gc>:
+@@ -1360,7 +1404,9 @@ pub trait TDisplayObject<'gc>:
  
      #[no_dynamic]
      fn set_depth(self, depth: Depth) {
@@ -18524,7 +18579,7 @@ index f02f5332..21621adf 100644
      }
  
      /// The untransformed inherent bounding box of this object.
-@@ -1425,6 +1452,11 @@ pub trait TDisplayObject<'gc>:
+@@ -1425,6 +1471,11 @@ pub trait TDisplayObject<'gc>:
      ///
      /// The `mode` parameter indicates which kind of bounds to return.
      fn bounds_with_transform(self, matrix: &Matrix, mode: BoundsMode) -> Rectangle<Twips> {
@@ -18536,7 +18591,7 @@ index f02f5332..21621adf 100644
          // A scroll rect completely overrides an object's bounds,
          // and can even grow the bounding box to be larger than the actual content
          if let Some(scroll_rect) = self.scroll_rect() {
-@@ -1440,6 +1472,7 @@ pub trait TDisplayObject<'gc>:
+@@ -1440,6 +1491,7 @@ pub trait TDisplayObject<'gc>:
          let mut bounds = *matrix * self.self_bounds(mode);
  
          if let Some(ctr) = self.as_container() {
@@ -18544,7 +18599,7 @@ index f02f5332..21621adf 100644
              for child in ctr.iter_render_list() {
                  let matrix = *matrix * child.base().matrix();
                  bounds = bounds.union(&child.bounds_with_transform(&matrix, mode));
-@@ -1496,6 +1529,7 @@ pub trait TDisplayObject<'gc>:
+@@ -1496,6 +1548,7 @@ pub trait TDisplayObject<'gc>:
      /// It is the callers responsibility to do so.
      fn set_matrix(self, matrix: Matrix) {
          self.base().set_matrix(matrix);
@@ -18552,30 +18607,92 @@ index f02f5332..21621adf 100644
      }
  
      /// Sets the color transform of this object.
-@@ -1524,6 +1558,14 @@ pub trait TDisplayObject<'gc>:
+@@ -1524,8 +1577,75 @@ pub trait TDisplayObject<'gc>:
      /// without applying the translation of this object's own scroll rect.
      #[no_dynamic]
      fn local_to_global_matrix_without_own_scroll_rect(self) -> Matrix {
-+        // Kept until anything moves: a hit test of a clip with hundreds of children asks for each child's, and
-+        // walking up from each every time was a quarter of Superfighters' time. Worked out from the object up,
-+        // as before: from the parent's kept one, rounding would give other twips than Flash.
++        // Kept until the object or one of its parents moves: a hit test of a clip with hundreds of children asks
++        // for each child's, and walking up from each every time was a quarter of Superfighters' time. Checking
++        // the parents' `changed_at` costs no matrices; AS2 games move objects between their hit tests, so one
++        // counter for the whole stage rarely held there (Super Mario 63).
 +        let changes = transform_changes();
-+        let (kept_at, kept) = self.base().world.get();
-+        if kept_at == changes {
-+            return kept;
++        let base = self.base();
++        let (kept_at, kept) = base.world.get();
++        if kept_at != 0 && base.changed_at.get() <= kept_at {
++            let mut node = self.parent();
++            let mut holds = true;
++            while let Some(display_object) = node {
++                if display_object.base().changed_at.get() > kept_at {
++                    holds = false;
++                    break;
++                }
++                if display_object.as_stage().is_some() {
++                    break;
++                }
++                node = display_object.parent();
++            }
++            if holds {
++                return kept;
++            }
 +        }
++
++        let own = base.matrix();
++        let parent = self.parent().filter(|parent| parent.as_stage().is_none());
++        let mut shift = NOT_SHIFTED;
++        let matrix = match parent {
++            None => {
++                if only_shifts(&own) {
++                    shift = shift_size(&own);
++                }
++                own
++            }
++            Some(parent) => {
++                // When every parent only moves its children (no scale, rotation or skew), the walk below just adds
++                // whole twips: one step from the parent's place gives the same twips. Super Mario 63's camera
++                // moves the level's clip, and its hundreds of children worked out their walks again each frame.
++                let parent_world = parent.local_to_global_matrix_without_own_scroll_rect();
++                let parent_shift = parent.base().world_shift.get();
++                let scroll = parent.scroll_rect().map(|rect| Matrix::translate(-rect.x_min, -rect.y_min));
++                let sizes = u64::from(parent_shift)
++                    + u64::from(scroll.as_ref().map_or(0, shift_size))
++                    + u64::from(shift_size(&own));
++                if parent_shift != NOT_SHIFTED && sizes < EXACT_SHIFTS {
++                    if only_shifts(&own) {
++                        shift = sizes as u32;
++                    }
++                    let mut matrix = own;
++                    if let Some(scroll) = scroll {
++                        matrix = scroll * matrix;
++                    }
++                    parent_world * matrix
++                } else {
++                    self.walk_to_stage(own)
++                }
++            }
++        };
++        base.world.set((changes, matrix));
++        base.world_shift.set(shift);
++        matrix
++    }
++
++    /// `own` taken through each parent's scroll rect and matrix up to the stage, as Flash rounds it.
++    #[no_dynamic]
++    fn walk_to_stage(self, own: Matrix) -> Matrix {
          let mut node = self.parent();
-         let mut matrix = self.base().matrix();
+-        let mut matrix = self.base().matrix();
++        let mut matrix = own;
          while let Some(display_object) = node {
-@@ -1538,6 +1580,7 @@ pub trait TDisplayObject<'gc>:
-             matrix = display_object.base().matrix() * matrix;
-             node = display_object.parent();
-         }
-+        self.base().world.set((changes, matrix));
+             // We want to transform to Stage-local coordinates,
+             // so do *not* apply the Stage's matrix
+@@ -1541,6 +1661,7 @@ pub trait TDisplayObject<'gc>:
          matrix
      }
  
-@@ -1877,7 +1920,32 @@ pub trait TDisplayObject<'gc>:
++
+     /// Returns the matrix for transforming from this object's local space to global stage space.
+     fn local_to_global_matrix(self) -> Matrix {
+         let mut matrix = Matrix::IDENTITY;
+@@ -1877,7 +1998,32 @@ pub trait TDisplayObject<'gc>:
  
      #[no_dynamic]
      fn set_name(self, mc: &Mutation<'gc>, name: AvmString<'gc>) {
@@ -18609,7 +18726,7 @@ index f02f5332..21621adf 100644
      }
  
      fn filters(self) -> Ref<'gc, [Filter]> {
-@@ -1893,16 +1961,29 @@ pub trait TDisplayObject<'gc>:
+@@ -1893,16 +2039,29 @@ pub trait TDisplayObject<'gc>:
      /// Returns the dot-syntax path to this display object, e.g. `_level0.foo.clip`
      #[no_dynamic]
      fn path(self) -> WString {
@@ -18647,7 +18764,7 @@ index f02f5332..21621adf 100644
      }
  
      /// Returns the Flash 4 slash-syntax path to this display object, e.g. `/foo/clip`.
-@@ -1956,12 +2037,40 @@ pub trait TDisplayObject<'gc>:
+@@ -1956,12 +2115,40 @@ pub trait TDisplayObject<'gc>:
          self.base().parent()
      }
  
@@ -18688,7 +18805,7 @@ index f02f5332..21621adf 100644
          let parent_removed = had_parent && parent.is_none();
  
          if parent_removed {
-@@ -2496,9 +2605,18 @@ pub trait TDisplayObject<'gc>:
+@@ -2496,9 +2683,18 @@ pub trait TDisplayObject<'gc>:
      /// Run any frame scripts (if they exist and this object needs to run them).
      fn run_frame_scripts(self, context: &mut UpdateContext<'gc>) {
          if let Some(container) = self.as_container() {
@@ -18707,7 +18824,7 @@ index f02f5332..21621adf 100644
          }
      }
  
-@@ -2509,8 +2627,11 @@ pub trait TDisplayObject<'gc>:
+@@ -2509,8 +2705,11 @@ pub trait TDisplayObject<'gc>:
      fn pre_render(self, _context: &mut RenderContext<'_, 'gc>) {
          let this = self.base();
          this.clear_invalidate_flag();
@@ -18715,13 +18832,13 @@ index f02f5332..21621adf 100644
 -            .set(this.has_scroll_rect().then(|| this.next_scroll_rect.get()));
 +        let scroll_rect = this.has_scroll_rect().then(|| this.next_scroll_rect.get());
 +        if this.scroll_rect.replace(scroll_rect) != scroll_rect {
-+            transform_changed();
++            this.transform_changed();
 +            self.forget_bounds();
 +        }
      }
  
      fn render_self(self, _context: &mut RenderContext<'_, 'gc>) {}
-@@ -2847,6 +2968,7 @@ pub trait TDisplayObject<'gc>:
+@@ -2847,6 +3046,7 @@ pub trait TDisplayObject<'gc>:
      /// If this object or any ancestor is marked as cacheAsBitmap, it will invalidate that cache.
      #[no_dynamic]
      fn invalidate_cached_bitmap(self) {
@@ -18729,7 +18846,7 @@ index f02f5332..21621adf 100644
          if self.base().invalidate_cached_bitmap() {
              // Don't inform ancestors if we've already done so this frame
              if let Some(parent) = self.parent() {
-@@ -2855,6 +2977,19 @@ pub trait TDisplayObject<'gc>:
+@@ -2855,6 +3055,19 @@ pub trait TDisplayObject<'gc>:
          }
      }
  
@@ -18749,7 +18866,7 @@ index f02f5332..21621adf 100644
      /// Retrieve a named property from the AVM1 object.
      ///
      /// This is required as some boolean properties in AVM1 can in fact hold any value.
-@@ -2983,6 +3118,29 @@ impl<'gc> DisplayObject<'gc> {
+@@ -2983,6 +3196,46 @@ impl<'gc> DisplayObject<'gc> {
      }
  }
  
@@ -18761,14 +18878,31 @@ index f02f5332..21621adf 100644
 +    static TRANSFORM_CHANGES: Cell<u64> = const { Cell::new(1) };
 +}
 +
++/// `world_shift` of an object that, or one of whose parents, scales, rotates or skews.
++const NOT_SHIFTED: u32 = u32::MAX;
++
++/// Under this many twips in all, every sum of moves is a whole `f32`, so adding them in any order gives the same
++/// twips as `Matrix` multiplying them one by one.
++const EXACT_SHIFTS: u64 = 1 << 23;
++
++/// Whether `matrix` only moves: multiplying by it adds its twips, exactly.
 +#[inline]
-+fn transform_changes() -> u64 {
-+    TRANSFORM_CHANGES.with(|c| c.get())
++fn only_shifts(matrix: &Matrix) -> bool {
++    matrix.a.to_bits() == 1.0f32.to_bits()
++        && matrix.b.to_bits() == 0
++        && matrix.c.to_bits() == 0
++        && matrix.d.to_bits() == 1.0f32.to_bits()
++}
++
++/// How many twips `matrix` moves by, along both axes.
++#[inline]
++fn shift_size(matrix: &Matrix) -> u32 {
++    matrix.tx.get().unsigned_abs().saturating_add(matrix.ty.get().unsigned_abs())
 +}
 +
 +#[inline]
-+fn transform_changed() {
-+    TRANSFORM_CHANGES.with(|c| c.set(c.get() + 1));
++fn transform_changes() -> u64 {
++    TRANSFORM_CHANGES.with(|c| c.get())
 +}
 +
 +/// Tells whether kept paths are still right: they are while this doesn't change.
@@ -18779,7 +18913,7 @@ index f02f5332..21621adf 100644
  bitflags! {
      /// Bit flags used by `DisplayObject`.
      #[derive(Clone, Copy)]
-@@ -3060,11 +3218,23 @@ bitflags! {
+@@ -3060,11 +3313,23 @@ bitflags! {
          /// `Sprite.constructChildren`).
          const MANUAL_FRAME_CONSTRUCT  = 1 << 16;
  
@@ -19054,7 +19188,7 @@ index dcd0578b..bf2c635a 100644
              child.set_clip_depth(0);
              prev_child.set_depth(prev_depth);
 diff --git a/core/src/display_object/graphic.rs b/core/src/display_object/graphic.rs
-index 63694f87..3628faf1 100644
+index 63694f87..da2ee9c4 100644
 --- a/core/src/display_object/graphic.rs
 +++ b/core/src/display_object/graphic.rs
 @@ -7,7 +7,7 @@ use crate::context::{RenderContext, UpdateContext};
@@ -19074,7 +19208,7 @@ index 63694f87..3628faf1 100644
  use std::cell::{OnceCell, RefCell, RefMut};
  use swf::{CharacterId, Point, Rectangle, Twips};
  
-@@ -47,16 +48,23 @@ pub struct GraphicData<'gc> {
+@@ -47,16 +48,24 @@ pub struct GraphicData<'gc> {
  
  impl<'gc> Graphic<'gc> {
      /// Construct a `Graphic` from it's associated `Shape` tag.
@@ -19096,10 +19230,11 @@ index 63694f87..3628faf1 100644
 +            has_records: !swf_shape.shape.is_empty(),
 +            shape: if tag.is_some() { None } else { Some(swf_shape) },
 +            tag,
++            hit_shape: OnceCell::new(),
              movie,
              scaled_handle: RefCell::new(TessellationCache::new()),
          };
-@@ -79,7 +87,9 @@ impl<'gc> Graphic<'gc> {
+@@ -79,7 +88,9 @@ impl<'gc> Graphic<'gc> {
              id: 0,
              shape_bounds: Default::default(),
              edge_bounds: Default::default(),
@@ -19110,16 +19245,17 @@ index 63694f87..3628faf1 100644
                  version: 32,
                  id: 0,
                  shape_bounds: Default::default(),
-@@ -90,7 +100,7 @@ impl<'gc> Graphic<'gc> {
+@@ -90,7 +101,8 @@ impl<'gc> Graphic<'gc> {
                      line_styles: Vec::new(),
                  },
                  shape: Vec::new(),
 -            },
 +            }),
++            hit_shape: OnceCell::new(),
              movie: *context.root_swf,
              scaled_handle: RefCell::new(TessellationCache::new()),
          };
-@@ -139,8 +149,11 @@ impl<'gc> Graphic<'gc> {
+@@ -139,8 +151,11 @@ impl<'gc> Graphic<'gc> {
          {
              let mut cache = shared.scaled_handle.borrow_mut();
              if let Some(handle) = cache.find_near_and_touch(current_scale) {
@@ -19133,7 +19269,7 @@ index 63694f87..3628faf1 100644
              }
          }
  
-@@ -150,7 +163,7 @@ impl<'gc> Graphic<'gc> {
+@@ -150,7 +165,7 @@ impl<'gc> Graphic<'gc> {
              .library_for_movie(shared.movie)
              .expect("Graphic's movie has a library");
          let new_handle = context.renderer.register_shape_with_scale(
@@ -19142,7 +19278,7 @@ index 63694f87..3628faf1 100644
              &MovieLibrarySource { library },
              current_scale,
          );
-@@ -248,7 +261,7 @@ impl<'gc> TDisplayObject<'gc> for Graphic<'gc> {
+@@ -248,7 +263,7 @@ impl<'gc> TDisplayObject<'gc> for Graphic<'gc> {
  
          if let Some(drawing) = self.0.drawing.get() {
              drawing.borrow().render(context);
@@ -19151,19 +19287,18 @@ index 63694f87..3628faf1 100644
              let transform = context.transform_stack.transform();
  
              // Calculate the current scale from the transform, to determine if
-@@ -283,8 +296,9 @@ impl<'gc> TDisplayObject<'gc> for Graphic<'gc> {
+@@ -283,8 +298,8 @@ impl<'gc> TDisplayObject<'gc> for Graphic<'gc> {
                      return true;
                  }
              } else {
 -                let shape = &self.0.shared.get().shape;
 -                return ruffle_render::shape_utils::shape_hit_test(shape, point, &local_matrix);
 +                let shared = self.0.shared.get();
-+                let shape = shared.shape();
-+                return ruffle_render::shape_utils::shape_hit_test(&shape, point, &local_matrix);
++                return ruffle_render::shape_utils::shape_hit_test(shared.hit_test_shape(), point, &local_matrix);
              }
          }
  
-@@ -326,14 +340,21 @@ impl<'gc> TDisplayObject<'gc> for Graphic<'gc> {
+@@ -326,14 +341,24 @@ impl<'gc> TDisplayObject<'gc> for Graphic<'gc> {
  }
  
  /// Data shared between all instances of a Graphic.
@@ -19177,21 +19312,32 @@ index 63694f87..3628faf1 100644
      id: CharacterId,
  
 +    /// The shape, unless it's read again from `tag` each time, with the version of the tag that defines it.
-+    #[collect(require_static)]
-+    shape: Option<swf::Shape>,
      #[collect(require_static)]
 -    shape: swf::Shape,
++    shape: Option<swf::Shape>,
++    #[collect(require_static)]
 +    tag: Option<(SwfSlice, u8)>,
++    /// A large shape read once for hit tests and kept: Super Mario 63 tests its ground's shapes many times a frame.
++    #[collect(require_static)]
++    hit_shape: OnceCell<swf::Shape>,
 +    has_records: bool,
  
      #[collect(require_static)]
      shape_bounds: Rectangle<Twips>,
-@@ -344,3 +365,22 @@ struct GraphicShared<'gc> {
+@@ -344,3 +369,30 @@ struct GraphicShared<'gc> {
      #[collect(require_static)]
      scaled_handle: RefCell<TessellationCache>,
  }
 +
 +impl GraphicShared<'_> {
++    /// The shape for hit tests: read from `tag` the first time only.
++    fn hit_test_shape(&self) -> &swf::Shape {
++        match &self.shape {
++            Some(shape) => shape,
++            None => self.hit_shape.get_or_init(|| self.shape().into_owned()),
++        }
++    }
++
 +    fn shape(&self) -> Cow<'_, swf::Shape> {
 +        if let Some(shape) = &self.shape {
 +            return Cow::Borrowed(shape);
@@ -19226,7 +19372,7 @@ index 449bed8a..1a1497e7 100644
          }
      }
 diff --git a/core/src/display_object/movie_clip.rs b/core/src/display_object/movie_clip.rs
-index 87da280c..85141db8 100644
+index 87da280c..592e7c1b 100644
 --- a/core/src/display_object/movie_clip.rs
 +++ b/core/src/display_object/movie_clip.rs
 @@ -4,7 +4,7 @@ use crate::avm1::Avm1;
@@ -19355,7 +19501,40 @@ index 87da280c..85141db8 100644
          if self.last_queued_script_frame() != Some(self.0.current_frame.get()) {
              // We explicitly clear this variable since AS3 may later GOTO back
              // to the already-ran frame. Since the frame number *has* changed
-@@ -2638,7 +2670,11 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
+@@ -2343,19 +2375,25 @@ impl<'gc> MovieClip<'gc> {
+         } else if self.avm1_parent().is_none() {
+             false
+         } else if let Some(object) = self.0.object1.get() {
++            // The names interned, not made again for every clip at every mouse pick.
++            let handlers: [AvmString<'gc>; 7] = [
++                istr!(context, "onDragOver"),
++                istr!(context, "onDragOut"),
++                istr!(context, "onPress"),
++                istr!(context, "onRelease"),
++                istr!(context, "onReleaseOutside"),
++                istr!(context, "onRollOut"),
++                istr!(context, "onRollOver"),
++            ];
+             let mut activation = Avm1Activation::from_nothing(
+                 context,
+                 ActivationIdentifier::root("[Mouse Pick]"),
+                 self.avm1_root(),
+             );
+ 
+-            ClipEvent::BUTTON_EVENT_METHODS
+-                .iter()
+-                .copied()
+-                .any(|handler| {
+-                    let handler = AvmString::new_utf8(activation.gc(), handler);
+-                    object.has_property(&mut activation, handler)
+-                })
++            handlers
++                .into_iter()
++                .any(|handler| object.has_property(&mut activation, handler))
+         } else {
+             false
+         }
+@@ -2638,7 +2676,11 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
                  let running_construct_frame = self
                      .0
                      .contains_flag(MovieClipFlags::RUNNING_CONSTRUCT_FRAME);
@@ -19367,7 +19546,7 @@ index 87da280c..85141db8 100644
                      // Under some conditions, we won't run `construct_frame` on
                      // a not-yet-constructed child
                      if child.object2().is_none() {
-@@ -2675,9 +2711,24 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
+@@ -2675,9 +2717,24 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
      fn run_frame_scripts(self, context: &mut UpdateContext<'gc>) {
          self.run_local_frame_scripts(context);
  
@@ -19392,7 +19571,7 @@ index 87da280c..85141db8 100644
      }
  
      fn render_self(self, context: &mut RenderContext<'_, 'gc>) {
-@@ -2687,6 +2738,24 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
+@@ -2687,6 +2744,24 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
          self.render_children(context);
      }
  
@@ -19417,7 +19596,27 @@ index 87da280c..85141db8 100644
      fn self_bounds(self, mode: BoundsMode) -> Rectangle<Twips> {
          let include_strokes = mode.includes_strokes();
  
-@@ -3155,9 +3224,10 @@ impl<'gc> TInteractiveObject<'gc> for MovieClip<'gc> {
+@@ -3079,7 +3154,10 @@ impl<'gc> TInteractiveObject<'gc> for MovieClip<'gc> {
+                 }
+             }
+ 
+-            let local_matrix = self.global_to_local_matrix()?;
++            // Nothing is hit at no scale. The parents' own were checked on the way here, so only a drawing needs
++            // the whole way back from the stage: working it out for every clip at every pick was a quarter of
++            // the places Super Mario 63 asked for.
++            self.base().matrix().inverse()?;
+ 
+             // Maybe we could skip recursing down at all if !world_bounds.contains(point),
+             // but a child button can have an invisible hit area outside the parent's bounds.
+@@ -3133,6 +3211,7 @@ impl<'gc> TInteractiveObject<'gc> for MovieClip<'gc> {
+             if self.mouse_enabled()
+                 && check_non_interactive
+                 && let Some(drawing) = self.drawing()
++                && let Some(local_matrix) = self.global_to_local_matrix()
+                 && drawing.hit_test(local_matrix * point, &local_matrix)
+             {
+                 return Some(this);
+@@ -3155,9 +3234,10 @@ impl<'gc> TInteractiveObject<'gc> for MovieClip<'gc> {
  
          if self.visible() {
              let this: InteractiveObject<'gc> = self.into();
@@ -19430,7 +19629,7 @@ index 87da280c..85141db8 100644
  
              if let Some(masker) = self.masker()
                  && !masker.hit_test_shape(context, point, HitTestOptions::empty())
-@@ -3278,8 +3348,10 @@ impl<'gc> TInteractiveObject<'gc> for MovieClip<'gc> {
+@@ -3278,8 +3358,10 @@ impl<'gc> TInteractiveObject<'gc> for MovieClip<'gc> {
              }
  
              // Check drawing, because this selects the current clip, it must have mouse enabled
@@ -19443,7 +19642,7 @@ index 87da280c..85141db8 100644
                  && drawing.hit_test(local_matrix * point, &local_matrix)
              {
                  return if self.mouse_enabled() {
-@@ -3568,9 +3640,10 @@ impl<'gc, 'a> MovieClipShared<'gc> {
+@@ -3568,9 +3650,10 @@ impl<'gc, 'a> MovieClipShared<'gc> {
          reader: &mut SwfStream<'a>,
          version: u8,
      ) -> Result<(), Error> {
@@ -19455,7 +19654,7 @@ index 87da280c..85141db8 100644
          self.library_mut(context)
              .register_character(id, Character::Graphic(graphic));
          Ok(())
-@@ -4777,7 +4850,7 @@ impl<'gc> MovieClipShared<'gc> {
+@@ -4777,7 +4860,7 @@ impl<'gc> MovieClipShared<'gc> {
          let tags = write.eager_tags.remove(&frame);
          // Optimization: free memory when the last tag is removed.
          if tags.is_some() && write.eager_tags.is_empty() {
@@ -19983,10 +20182,10 @@ index 2ff44500..21ee8a17 100644
              use crate::font::FontFileData;
 diff --git a/core/src/probe.rs b/core/src/probe.rs
 new file mode 100644
-index 00000000..813d4644
+index 00000000..90939c6a
 --- /dev/null
 +++ b/core/src/probe.rs
-@@ -0,0 +1,149 @@
+@@ -0,0 +1,155 @@
 +//! Where ActionScript 3 spends its time, by kind of op, and what copying pictures on the CPU does. Only with the
 +//! `probe` feature, and for one thread.
 +#![allow(static_mut_refs)]
@@ -20049,15 +20248,21 @@ index 00000000..813d4644
 +        }
 +    }
 +}
-+static mut CALLS: std::collections::BTreeMap<String, u32> = std::collections::BTreeMap::new();
-+static mut LEFT: std::collections::BTreeMap<String, u32> = std::collections::BTreeMap::new();
-+/// Counts where compiled code leaves for the interpreter.
-+pub fn left(name: impl FnOnce() -> String) {
-+    unsafe { *LEFT.entry(name()).or_default() += 1 }
++/// Counts by what they're of, with the name worked out the first time in each report: making it at every call took
++/// most of Superfighters' frame, which calls tens of thousands of times a second.
++type Counts = std::collections::BTreeMap<(usize, usize), (String, u32)>;
++static mut CALLS: Counts = Counts::new();
++static mut LEFT: Counts = Counts::new();
++fn count(counts: &mut Counts, key: (usize, usize), name: impl FnOnce() -> String) {
++    counts.entry(key).or_insert_with(|| (name(), 0)).1 += 1;
 +}
-+/// Counts what the interpreter calls, under this name.
-+pub fn called(name: impl FnOnce() -> String) {
-+    unsafe { *CALLS.entry(name()).or_default() += 1 }
++/// Counts where compiled code leaves for the interpreter: the method's address and the op's place, and its name.
++pub fn left(key: (usize, usize), name: impl FnOnce() -> String) {
++    unsafe { count(&mut LEFT, key, name) }
++}
++/// Counts what the interpreter calls: the method's address, and its name.
++pub fn called(key: usize, name: impl FnOnce() -> String) {
++    unsafe { count(&mut CALLS, (key, 0), name) }
 +}
 +pub fn enter() {
 +    unsafe { DEPTH += 1 }
@@ -20118,7 +20323,7 @@ index 00000000..813d4644
 +            }
 +        }
 +        SLOT = [EMPTY; SLOTS];
-+        let mut left: Vec<(String, u32)> = std::mem::take(&mut LEFT).into_iter().collect();
++        let mut left: Vec<(String, u32)> = std::mem::take(&mut LEFT).into_values().collect();
 +        left.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
 +        for (name, count) in left.into_iter().take(110) {
 +            eprintln!(
@@ -20126,7 +20331,7 @@ index 00000000..813d4644
 +                f64::from(count) / f64::from(frames.max(1))
 +            );
 +        }
-+        let mut calls: Vec<(String, u32)> = std::mem::take(&mut CALLS).into_iter().collect();
++        let mut calls: Vec<(String, u32)> = std::mem::take(&mut CALLS).into_values().collect();
 +        calls.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
 +        for (name, count) in calls.into_iter().take(60) {
 +            eprintln!(

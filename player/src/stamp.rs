@@ -578,19 +578,48 @@ pub fn draw(target: &Picture, stamps: &[Stamp], clip: Option<PixelRegion>) -> bo
         let from = s.picture.copy.borrow();
         let Some(from) = &*from else { continue };
         let (stride, tint) = (s.picture.size.0 as usize, Tint::of(s));
-        // The last pixel tinted, as many in a row are the same.
-        let mut last = (0, 0);
+        // Texels one to one, untinted: whole runs of rows at once with the host's vectors. Super House of Dead Ninjas
+        // lays a screen-sized picture over its screen each frame, which pixel by pixel was a fifth of its time.
+        let first = columns[0] as usize;
+        if tint.is_none() && columns.iter().enumerate().all(|(n, &c)| c as usize == first + n) {
+            let mut n = 0;
+            while n < rows.len() {
+                let run = 1 + rows[n + 1..].iter().zip(rows[n] + 1..).take_while(|(r, next)| **r == *next).count();
+                let start = (y as usize + n) * w as usize + x as usize;
+                let from_start = rows[n] as usize * stride + first;
+                crate::host::blend_over(&mut to.px[start..], w as usize, &from.px[from_start..], stride, columns.len(), run);
+                n += run;
+            }
+            to.mark(PixelRegion { x_min: x, y_min: y, x_max: x + columns.len() as u32, y_max: y + rows.len() as u32 });
+            continue;
+        }
+        // Tinted, a row at a time into a line, then blended with the host's vectors. The colours tinted are kept: a
+        // tint divides each channel by alpha, and pixel art has few colours (Super House of Dead Ninjas draws strips
+        // of its tinted background, 190,000 pixels a frame). Starting all 0 is right: 0 tints to 0.
+        if let Some(t) = &tint {
+            let mut kept = [(0u32, 0u32); 256];
+            let mut line = vec![0u32; columns.len()];
+            for (n, row) in rows.iter().enumerate() {
+                let source = &from.px[*row as usize * stride..][..stride];
+                for (made, column) in line.iter_mut().zip(&columns) {
+                    let c = source[*column as usize];
+                    let slot = &mut kept[(c.wrapping_mul(0x9E37_79B1) >> 24) as usize];
+                    if slot.0 != c {
+                        *slot = (c, t.apply(c));
+                    }
+                    *made = slot.1;
+                }
+                let start = (y as usize + n) * w as usize + x as usize;
+                crate::host::blend_over(&mut to.px[start..], w as usize, &line, line.len(), line.len(), 1);
+            }
+            to.mark(PixelRegion { x_min: x, y_min: y, x_max: x + columns.len() as u32, y_max: y + rows.len() as u32 });
+            continue;
+        }
         for (n, row) in rows.iter().enumerate() {
             let source = &from.px[*row as usize * stride..][..stride];
             let start = (y as usize + n) * w as usize + x as usize;
             for (below, column) in to.px[start..start + columns.len()].iter_mut().zip(&columns) {
-                let mut c = source[*column as usize];
-                if let Some(t) = &tint {
-                    if c != last.0 {
-                        last = (c, t.apply(c));
-                    }
-                    c = last.1;
-                }
+                let c = source[*column as usize];
                 if c >> 24 == 255 {
                     *below = c;
                 } else if c != 0 {

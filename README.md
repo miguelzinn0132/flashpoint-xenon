@@ -97,7 +97,7 @@ Each controller button sends a key or a mouse click to the game. The defaults:
 | Left stick press | P | | |
 
 Any button can be changed to any key, a click, or nothing, and the left stick to the arrow keys or the mouse. Each player
-also has a mouse speed. Changes made from a game's menu apply to that game only; changes from the launcher's Options apply
+also has a cursor speed. Changes made from a game's menu apply to that game only; changes from the launcher's Options apply
 to every game, except for buttons a game has changed itself.
 
 Up to four controllers can play at once, each with its own player's controls; LB and RB switch between Players 1 to 4 on
